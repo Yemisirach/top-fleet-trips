@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Query
 
 from app.core.auth import require_user
 from app.core.scope import scope_dashboard
-from app.core.server_cache import cache_get, cache_get_stale, cache_stored_at, cache_sync_status
+from app.core.server_cache import cache_delete_prefix, cache_get, cache_get_stale, cache_stored_at, cache_sync_status
 from app.services.fleet_store import sync_fleet_store
 
 router = APIRouter()
@@ -34,7 +34,7 @@ async def fleet_shared_copy(
 ) -> dict:
     """One server copy for every manager browser. Redis only. Does not touch live Odoo or the header time."""
     today = datetime.now(ADDIS).date().isoformat()
-    profit_key = "fleet:reports:daily-profit:v16:today"
+    profit_key = "fleet:reports:daily-profit:v27:today"
     dash_key = "fleet:dashboard:full:v7"
     profit = _saved(profit_key)
     report_date = today
@@ -59,6 +59,13 @@ async def fleet_shared_copy(
 
 @router.post("/sync")
 async def fleet_sync_now(user: dict = Depends(require_user)) -> dict:
+    for prefix in (
+        "fleet:reports:daily-profit:v16",
+        "fleet:reports:daily-profit:v17",
+        "fleet:reports:finance-summary:v5",
+        "fleet:reports:finance-cards:v3",
+    ):
+        cache_delete_prefix(prefix)
     status = await sync_fleet_store("manual")
     return {
         "synced_at": status.get("synced_at"),

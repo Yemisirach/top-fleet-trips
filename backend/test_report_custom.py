@@ -47,5 +47,5 @@ class SaveDateTests(unittest.IsolatedAsyncioTestCase):
              patch('app.routers.reports.cache_get_stale', return_value=None), \
              patch('app.routers.reports.cache_del') as delete:
             await save_daily_profit_custom_data(DailyProfitCustomPayload(report_date='2020-01-02', row_key='ABC:101', actual='500'), {'username': 'manager'})
-        self.assertEqual(read.call_args.args[0], 'fleet:reports:daily-profit:v16:2020-01-02')
-        self.assertEqual(delete.call_args.args[0], 'fleet:reports:daily-profit:v16:2020-01-02')
+        self.assertEqual(read.call_args.args[0], 'fleet:reports:daily-profit:v19:2020-01-02')
+        self.assertEqual(delete.call_args.args[0], 'fleet:reports:daily-profit:v19:2020-01-02')

@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import { formatSyncTime, readLastSync, syncFleetNow } from "@/lib/api";
+import { formatSyncTime, pullServerSyncTime, readLastSync, syncFleetNow } from "@/lib/api";
 import type { Trip } from "@/types/trip";
 
 export function tripLastSync(trip: Pick<Trip, "mayet_captured_at" | "write_date" | "departure_date" | "create_date">): string {
@@ -19,11 +19,14 @@ export function useFleetSync() {
     const offlineNow = () => setOnline(false);
     read();
     setOnline(window.navigator.onLine);
+    void pullServerSyncTime().then(() => read());
+    const timer = window.setInterval(() => { void pullServerSyncTime().then(() => read()); }, 15_000);
     window.addEventListener("fleet-synced", read);
     window.addEventListener("storage", read);
     window.addEventListener("online", onlineNow);
     window.addEventListener("offline", offlineNow);
     return () => {
+      window.clearInterval(timer);
       window.removeEventListener("fleet-synced", read);
       window.removeEventListener("storage", read);
       window.removeEventListener("online", onlineNow);

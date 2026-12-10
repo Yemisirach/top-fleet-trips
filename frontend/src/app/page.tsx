@@ -5,18 +5,19 @@ import { useRouter } from "next/navigation";
 import { ChevronDown, ChevronRight, Map, PanelRightOpen } from "lucide-react";
 import Sidebar, { type SidebarView } from "@/components/layout/Sidebar";
 import Topbar from "@/components/layout/Topbar";
-import AnalyticsStrip, { addisTodayKey, daysInMonth, overviewFocusDate, overviewPeriodLabel, tripInCurrentPeriod, type OverviewPeriod } from "@/components/dashboard/AnalyticsStrip";
+import AnalyticsStrip, { addisTodayKey, daysInMonth, overviewFocusDate, overviewPeriodLabel, touchedOnAddisDay, tripInCurrentPeriod, type OverviewPeriod } from "@/components/dashboard/AnalyticsStrip";
 import TripCard from "@/components/dashboard/TripCard";
 import TripTable from "@/components/dashboard/TripTable";
 import { useDashboard } from "@/hooks/useDashboard";
 import { useFleetUser } from "@/hooks/useFleetUser";
 import { useTheme } from "@/hooks/useTheme";
-import { isSupervisor } from "@/lib/scope";
+import { isSupervisor, plateKey } from "@/lib/scope";
 import { buildJourneyRoute, buildMayetUrl, displayLocation, getJourneyDestinations, mayetSearchTerm, money, normalizeState, stateLabel, paymentLabel, tripDisplayName } from "@/lib/formatters";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { API_BASE, fetchCachedJson, formatSyncTime, readCachedJson, sessionIsActive } from "@/lib/api";
 import LastSyncLabel, { tripLastSync } from "@/components/layout/LastSync";
-import type { DailyProfit, PaymentRequest, Trip } from "@/types/trip";
+import type { DailyProfit, DailyProfitRow, PaymentRequest, Trip } from "@/types/trip";
+import SupervisorReports from "@/components/reports/SupervisorReports";
 
 const DashboardMap = dynamic(
   () => import("@/components/dashboard/DashboardMap"),
@@ -109,10 +110,12 @@ export default function DashboardPage() {
   const [overviewPeriod, setOverviewPeriod] = useState<OverviewPeriod>("daily");
   const [overviewDate, setOverviewDate] = useState(addisTodayKey);
   const [paymentRequests, setPaymentRequests] = useState<PaymentRequest[]>([]);
-  const [dailyTotals, setDailyTotals] = useState<DailyProfit["totals"] | null>(null);
+  const [dailyByDate, setDailyByDate] = useState<Record<string, DailyProfit["totals"]>>({});
+  const [dailyRowsByDate, setDailyRowsByDate] = useState<Record<string, DailyProfitRow[]>>({});
+  const [selectedSupervisor, setSelectedSupervisor] = useState<string | null>(null);
 
   useEffect(() => {
-    const cacheKey = "reports:payment-requests:odoo-db-v6-trip";
+    const cacheKey = "reports:payment-requests:odoo-db-v7-approve";
     const cached = readCachedJson<PaymentRequest[]>(cacheKey);
     if (cached) setPaymentRequests(cached);
     fetchCachedJson<PaymentRequest[]>(`${API_BASE}/reports/payment-requests`, undefined, {
@@ -121,32 +124,73 @@ export default function DashboardPage() {
     }).then(setPaymentRequests).catch(() => undefined);
   }, []);
 
+  const profitHasMoney = (totals?: DailyProfit["totals"] | null) =>
+    Number(totals?.revenue_total || 0) !== 0 || Number(totals?.cost_total || 0) !== 0;
+
+  const savedDailyProfit = (date: string) => {
+    const keys = [
+      `reports:daily-profit:${date}`,
+      `reports:daily-profit-v13:${date}`,
+      `reports:weekly-day:v1:${date}`,
+      "reports:daily-profit-v13:latest",
+      "reports:daily-profit:latest",
+    ];
+    let empty: DailyProfit | undefined;
+    for (const key of keys) {
+      const saved = readCachedJson<DailyProfit>(key);
+      if (!saved?.totals) continue;
+      if (!(saved.report_date === date || key.endsWith(`:${date}`))) continue;
+      if (profitHasMoney(saved.totals)) return saved;
+      empty = empty || saved;
+    }
+    return empty;
+  };
+
   useEffect(() => {
     if (view !== "overview" || !overviewDate) return;
     let cancelled = false;
-    setDailyTotals(null);
-    const apply = (reportDate?: string | null, totals?: DailyProfit["totals"] | null) => {
-      if (cancelled || !totals || reportDate !== overviewDate) return;
-      setDailyTotals(totals);
+    const apply = (reportDate?: string | null, totals?: DailyProfit["totals"] | null, rows?: DailyProfitRow[] | null) => {
+      if (cancelled || !totals) return;
+      const day = reportDate || overviewDate;
+      const nextRows = rows || [];
+      if (reportDate && reportDate !== overviewDate) {
+        setDailyByDate((current) => current[day] ? current : { ...current, [day]: totals });
+        if (nextRows.length) setDailyRowsByDate((current) => current[day]?.length ? current : { ...current, [day]: nextRows });
+        return;
+      }
+      setDailyByDate((current) => ({ ...current, [overviewDate]: totals }));
+      setDailyRowsByDate((current) => ({ ...current, [overviewDate]: nextRows }));
     };
-    const cached = readCachedJson<DailyProfit>(`reports:daily-profit:${overviewDate}`);
-    apply(cached?.report_date, cached?.totals);
-    const onLocal = () => {
-      const saved = readCachedJson<DailyProfit>(`reports:daily-profit:${overviewDate}`);
-      apply(saved?.report_date, saved?.totals);
-      const payments = readCachedJson<PaymentRequest[]>("reports:payment-requests:odoo-db-v6-trip");
+    const cached = savedDailyProfit(overviewDate);
+    apply(cached?.report_date || overviewDate, cached?.totals, cached?.rows);
+    const onLocal = (event: Event) => {
+      const detail = (event as CustomEvent<{ cacheKey?: string; data?: DailyProfit }>).detail;
+      const published = detail?.cacheKey?.includes("daily-profit") || detail?.cacheKey?.includes("weekly-day") ? detail.data : undefined;
+      if (published?.totals && published.report_date) {
+        setDailyByDate((current) => ({ ...current, [published.report_date as string]: published.totals }));
+        if (published.rows) setDailyRowsByDate((current) => ({ ...current, [published.report_date as string]: published.rows }));
+      }
+      const saved = savedDailyProfit(overviewDate);
+      apply(saved?.report_date || overviewDate, saved?.totals, saved?.rows);
+      const payments = readCachedJson<PaymentRequest[]>("reports:payment-requests:odoo-db-v7-approve");
       if (payments) setPaymentRequests(payments);
     };
-    window.addEventListener("fleet-local-ready", onLocal);
-    window.addEventListener("fleet-cache-updated", onLocal);
-    fetchCachedJson<DailyProfit>(`${API_BASE}/reports/daily-profit?report_date=${overviewDate}`, undefined, {
+    const pull = () => fetchCachedJson<DailyProfit>(`${API_BASE}/reports/daily-profit?report_date=${overviewDate}`, undefined, {
       ttlMs: 60_000,
       cacheKey: `reports:daily-profit:${overviewDate}`,
-    }).then((report) => apply(report.report_date, report.totals)).catch(() => undefined);
+      ignoreSaved: true,
+    }).then((report) => apply(report.report_date, report.totals, report.rows)).catch(() => undefined);
+    window.addEventListener("fleet-local-ready", onLocal);
+    window.addEventListener("fleet-cache-updated", onLocal);
+    window.addEventListener("fleet-live-synced", pull);
+    void pull();
+    const timer = window.setInterval(() => { if (!cancelled) void pull(); }, 30_000);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
       window.removeEventListener("fleet-local-ready", onLocal);
       window.removeEventListener("fleet-cache-updated", onLocal);
+      window.removeEventListener("fleet-live-synced", pull);
     };
   }, [overviewDate, view]);
 
@@ -221,6 +265,47 @@ export default function DashboardPage() {
     });
   }, [filteredTrips, overviewDate, overviewPeriod, routeFilter, tripDateScope]);
 
+  const overviewDayTrips = useMemo(() => {
+    if (overviewPeriod !== "daily") return filteredTrips;
+    const day = overviewDate;
+    const rows = dailyRowsByDate[day] || [];
+    const ids = new Set(rows.map((row) => String(row.trip_id || "")).filter((id) => id && id !== "0"));
+    const plates = new Set(rows.map((row) => plateKey(row.plate_number)).filter(Boolean));
+    const stamp = `${day}T12:00:00Z`;
+    const seenPlates = new Set<string>();
+    const seenIds = new Set<string>();
+    const matched = filteredTrips.flatMap((trip) => {
+      const legIds = (trip.trips || []).map((leg) => String(leg.id || "")).filter(Boolean);
+      const plate = plateKey(trip.vehicle_plate);
+      const inReport = ids.has(String(trip.id)) || legIds.some((id) => ids.has(id)) || Boolean(plate && plates.has(plate));
+      if (!touchedOnAddisDay(trip, day) && !inReport) return [];
+      if (plate) seenPlates.add(plate);
+      legIds.forEach((id) => seenIds.add(id));
+      if (touchedOnAddisDay(trip, day)) return [trip];
+      return [{ ...trip, write_date: stamp }];
+    });
+    const extra = rows.flatMap((row) => {
+      const id = String(row.trip_id || "");
+      const plate = plateKey(row.plate_number);
+      if ((plate && seenPlates.has(plate)) || (id && seenIds.has(id))) return [];
+      if (plate) seenPlates.add(plate);
+      return [{
+        id: `day:${day}:${id || row.plate_number || row.no}`,
+        vehicle_plate: row.plate_number,
+        driver_name: row.driver_name,
+        destination: row.remarks,
+        origin: row.remarks,
+        create_date: stamp,
+        write_date: stamp,
+        total_revenue: Number(row.rent_amount || 0),
+        total_expense: Number(row.daily_total_cost || 0),
+        status: "done",
+        state: "done",
+      } as Trip];
+    });
+    return [...matched, ...extra];
+  }, [dailyRowsByDate, filteredTrips, overviewDate, overviewPeriod]);
+
   const rawTripRows = useMemo(() => data.all_trip_rows ?? [], [data.all_trip_rows]);
   const filteredRawTripRows = useMemo(() => {
     const q = searchValue.toLowerCase().trim();
@@ -285,7 +370,8 @@ export default function DashboardPage() {
           state: row.state || "available",
           departure_date: row.departure_date,
           arrival_date: row.arrival_date,
-          write_date: row.arrival_date || row.departure_date,
+          create_date: row.create_date,
+          write_date: row.write_date || row.arrival_date || row.departure_date,
           mayet_url: undefined,
         };
         const destinations = row.destination_name || "Destination not set";
@@ -298,7 +384,13 @@ export default function DashboardPage() {
           trip,
           destinations,
           dbLocation,
+          touched: touchedOnAddisDay({ create_date: row.create_date, write_date: row.write_date } as Trip, overviewDate),
         };
+      })
+      .filter((row) => {
+        if (overviewPeriod !== "daily") return true;
+        const plates = new Set((dailyRowsByDate[overviewDate] || []).map((item) => plateKey(item.plate_number)).filter(Boolean));
+        return row.touched || plates.has(plateKey(row.trip.vehicle_plate));
       })
       .sort((a, b) => {
         const aActive = ["available", "assigned", "dispatched"].includes(normalizeState(a.trip.status));
@@ -306,7 +398,7 @@ export default function DashboardPage() {
         if (aActive !== bActive) return aActive ? -1 : 1;
         return String(a.trip.vehicle_plate || "").localeCompare(String(b.trip.vehicle_plate || ""));
       });
-  }, [data.vehicle_locations]);
+  }, [dailyRowsByDate, data.vehicle_locations, overviewDate, overviewPeriod]);
 
   const formatDateTime = (value?: string) => {
     if (!value) return "Not set";
@@ -476,17 +568,17 @@ export default function DashboardPage() {
                   })}
                 </select>
               </div>
-              <AnalyticsStrip data={data} trips={filteredTrips} paymentRequests={paymentRequests} dailyTotals={overviewPeriod === "daily" ? dailyTotals : null} period={overviewPeriod} focusDate={overviewDate} onOpenView={handleOpenView} />
+              <AnalyticsStrip data={data} trips={overviewDayTrips} paymentRequests={paymentRequests} dailyTotals={overviewPeriod === "daily" ? dailyByDate[overviewDate] || null : null} period={overviewPeriod} focusDate={overviewDate} onOpenView={handleOpenView} />
 
               {/* Recent trip table + financial summary */}
               <div className="grid grid-cols-1 gap-4">
                 <div className="panel">
                   <div className="panel-header">
-                    <div className="panel-title">Recent Journeys</div>
-                    <div className="muted">{overviewPeriodLabel(overviewPeriod, overviewFocusDate(overviewDate))}</div>
+                    <div className="panel-title">{overviewPeriod === "daily" ? "Created or updated" : "Recent Journeys"}</div>
+                    <div className="muted">{overviewPeriod === "daily" ? `Created or updated ${overviewPeriodLabel(overviewPeriod, overviewFocusDate(overviewDate))}` : overviewPeriodLabel(overviewPeriod, overviewFocusDate(overviewDate))}</div>
                   </div>
                   <div className="journey-table-panel-body overflow-x-auto">
-                    <TripTable trips={filteredTrips.filter((trip) => tripInCurrentPeriod(trip, overviewPeriod, overviewFocusDate(overviewDate)))} limit={10} />
+                    <TripTable trips={overviewPeriod === "daily" ? overviewDayTrips : filteredTrips.filter((trip) => tripInCurrentPeriod(trip, overviewPeriod, overviewFocusDate(overviewDate)))} />
                   </div>
                 </div>
               </div>
@@ -496,7 +588,9 @@ export default function DashboardPage() {
                   <div>
                     <div className="panel-title">DB Current Locations</div>
                     <div className="muted" style={{ fontSize: 12, marginTop: 3 }}>
-                      {locationDetailRows.length} journeys with DB current location, destination, last update, and detail links
+                      {overviewPeriod === "daily"
+                        ? `${locationDetailRows.length} vehicles created or updated ${overviewPeriodLabel("daily", overviewFocusDate(overviewDate))}`
+                        : `${locationDetailRows.length} journeys with DB current location, destination, last update, and detail links`}
                     </div>
                   </div>
                 </div>
@@ -601,20 +695,21 @@ export default function DashboardPage() {
                 <div className="panel-title">Supervisors</div>
               </div>
               <div style={{ overflowX: "auto" }}>
-                <table className="fleet-table" id="supervisor-table">
+                <table className="fleet-table pin-scroll" id="supervisor-table">
                   <thead>
                     <tr>
                       {["Supervisor", "Vehicles", "Trips", "Active Scope", "Revenue", "Expense", "Net"].map((h) => (
-                        <th key={h}>{h}</th>
+                        <th key={h} className={h === "Supervisor" ? "pin-col" : undefined}>{h}</th>
                       ))}
                     </tr>
                   </thead>
                   <tbody>
                     {supervisorRows.map((row) => {
                       const net = row.revenue - row.expense;
+                      const open = selectedSupervisor === row.name;
                       return (
-                        <tr key={row.name}>
-                          <td>{row.name}</td>
+                        <tr key={row.name} onClick={() => setSelectedSupervisor(open ? null : row.name)} style={{ cursor: "pointer" }} title="Open performance">
+                          <td className="pin-col">{open ? "▾ " : ""}{row.name}</td>
                           <td>{Array.from(row.vehicles).join(", ")}</td>
                           <td>{row.trips}</td>
                           <td>
@@ -638,6 +733,15 @@ export default function DashboardPage() {
                   </tbody>
                 </table>
               </div>
+              {selectedSupervisor && (
+                <div style={{ padding: 16, borderTop: "1px solid var(--border)" }}>
+                  <div className="panel-title" style={{ marginBottom: 12 }}>{selectedSupervisor} · reports</div>
+                  <SupervisorReports
+                    supervisor={selectedSupervisor}
+                    plates={Array.from(supervisorRows.find((row) => row.name === selectedSupervisor)?.vehicles || [])}
+                  />
+                </div>
+              )}
             </div>
           )}
 

@@ -65,7 +65,7 @@ export default function Sidebar({ currentView, onViewChange, mobileOpen, onClose
     const warm = (nextRole: string) => {
       if (!nextRole || cancelled) return;
       const hrefs = nextRole === "supervisor"
-        ? ["/supervisor", "/supervisor?view=journeys", "/location", "/map"]
+        ? ["/supervisor", "/supervisor?view=journeys", "/supervisor?view=daily", "/location", "/map"]
         : ["/", "/?view=trips", "/?view=supervisors", "/map", "/payments", "/finance", "/reports"];
       hrefs.forEach((href) => router.prefetch(href));
     };
@@ -94,6 +94,28 @@ export default function Sidebar({ currentView, onViewChange, mobileOpen, onClose
     router.push("/login");
   }, [router]);
 
+  const openSupervisorView = (event: { preventDefault: () => void }, view: "vehicles" | "journeys" | "daily", href: string) => {
+    if (pathname !== "/supervisor") return;
+    event.preventDefault();
+    window.history.replaceState(null, "", href);
+    window.dispatchEvent(new CustomEvent("fleet-supervisor-view", { detail: view }));
+    onCloseMobile?.();
+  };
+
+  const clearStackedPage = () => {
+    const shells = document.querySelectorAll(".app-shell");
+    shells.forEach((shell, index) => {
+      if (index < shells.length - 1) shell.remove();
+    });
+    document.querySelectorAll(".leaflet-container, .leaflet-pane, .leaflet-map-pane, .leaflet-tile-pane").forEach((node) => {
+      if (!node.closest(".app-shell")) node.remove();
+    });
+  };
+
+  useEffect(() => {
+    clearStackedPage();
+  }, [pathname]);
+
   return (
     <aside className={`sidebar${collapsed ? " collapsed" : ""}${mobileOpen ? " open" : ""}`}>
       {/* Brand */}
@@ -116,17 +138,21 @@ export default function Sidebar({ currentView, onViewChange, mobileOpen, onClose
       </div>
 
       {/* Nav */}
-      <nav className="sidebar-nav" id="nav" onClick={() => onCloseMobile?.()}>
+      <nav className="sidebar-nav" id="nav" onClick={() => { clearStackedPage(); onCloseMobile?.(); }}>
         {!collapsed && <div className="nav-section">{supervisor ? "Assigned vehicles" : "Dashboard"}</div>}
         {supervisor && (
           <>
-            <Link href="/supervisor" prefetch className={`nav-btn${currentView === "overview" ? " active" : ""}`}>
+            <Link href="/supervisor" prefetch className={`nav-btn${currentView === "overview" ? " active" : ""}`} onClick={(event) => openSupervisorView(event, "vehicles", "/supervisor")}>
               <LayoutDashboard size={18} />
               {!collapsed && <span className="nav-label">My vehicles</span>}
             </Link>
-            <Link href="/supervisor?view=journeys" prefetch className={`nav-btn${currentView === "trips" ? " active" : ""}`}>
+            <Link href="/supervisor?view=journeys" prefetch className={`nav-btn${currentView === "trips" ? " active" : ""}`} onClick={(event) => openSupervisorView(event, "journeys", "/supervisor?view=journeys")}>
               <Truck size={18} />
               {!collapsed && <span className="nav-label">Journeys</span>}
+            </Link>
+            <Link href="/supervisor?view=daily" prefetch className={`nav-btn${currentView === "reports" ? " active" : ""}`} onClick={(event) => openSupervisorView(event, "daily", "/supervisor?view=daily")}>
+              <FileText size={18} />
+              {!collapsed && <span className="nav-label">Report</span>}
             </Link>
             <Link href="/location" prefetch className={`nav-btn${currentView === "locations" ? " active" : ""}`}>
               <MapPin size={18} />

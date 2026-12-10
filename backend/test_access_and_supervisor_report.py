@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 from app.main import app, _supervisor_blocked, _assigned_detail
-from app.routers.supervisor import assemble_report, daily_report
+from app.routers.supervisor import assemble_report, build_operation_report, daily_report, daily_sheet_rows, expense_bucket, operation_rows_from_saved
 from app.core import auth
 
 SUPERVISOR = {"username": "alice", "name": "Alice", "role": "supervisor"}
@@ -17,7 +17,7 @@ class AccessTests(TestCase):
                       "/api/dashboard/vehicles", "/api/reports/payment-requests", "/api/reports/finance-cards",
                       "/api/vehicles/supervisors", "/api/integrations/odoo/schema"]:
             self.assertTrue(_supervisor_blocked(route), route)
-        for route in ["/api/supervisor/daily-report", "/api/dashboard/full", "/api/dashboard/vehicle-history/123"]:
+        for route in ["/api/supervisor/daily-report", "/api/supervisor/performance", "/api/supervisor/daily-profit", "/api/supervisor/operation-report", "/api/dashboard/full", "/api/dashboard/vehicle-history/123"]:
             self.assertFalse(_supervisor_blocked(route), route)
 
     def test_http_denies_supervisor_direct_access(self):
@@ -45,6 +45,84 @@ class AccessTests(TestCase):
         self.assertEqual(report["revenue"], 400)
         self.assertEqual(len(report["vehicles"]), 1)
         self.assertEqual(report["vehicles"][0]["trips"][0]["cost_items"][0]["total"], 50)
+
+    def test_daily_sheet_is_one_row_per_assigned_vehicle_and_uses_that_dates_amounts(self):
+        vehicles = [
+            {"license_plate": "3-30726 AA", "driver_name": "Yonas Tadesse"},
+            {"license_plate": "3-08545 AA", "driver_name": "Adisu Teshome"},
+        ]
+        profit_rows = [
+            {"plate_number": "3-30726 AA", "driver_name": "Yonas Tadesse", "rent_amount": 180000, "daily_total_cost": 90230, "remarks": "Addis-Djibouti", "actual": "200000", "remark": "Semera agent"},
+            {"plate_number": "330726", "rent_amount": 1000, "daily_total_cost": 0, "remarks": "Addis-Djibouti", "actual": "5000", "remark": "Semera agent"},
+            {"plate_number": "9-99999 AA", "rent_amount": 9000, "daily_total_cost": 1000},
+        ]
+        rows = daily_sheet_rows(vehicles, profit_rows)
+        self.assertEqual([row["plate_number"] for row in rows], ["3-30726 AA", "3-08545 AA"])
+        self.assertEqual(rows[0]["rent_amount"], 181000)
+        self.assertEqual(rows[0]["daily_total_cost"], 90230)
+        self.assertEqual(rows[0]["remarks"], "Addis-Djibouti")
+        self.assertEqual(rows[0]["actual"], "205000.00")
+        self.assertEqual(rows[0]["remark"], "Semera agent")
+        self.assertEqual(rows[1]["rent_amount"], 0)
+        self.assertEqual(rows[1]["remarks"], "")
+        self.assertIsNone(rows[1]["actual"])
+
+    def test_operation_report_splits_that_dates_costs_and_skips_other_vehicles(self):
+        self.assertEqual(expense_bucket("Fuel - Round-trip"), "fuel")
+        self.assertEqual(expense_bucket("Per Diem - Standard"), "per_diem")
+        self.assertEqual(expense_bucket("Loading labor"), "other")
+        vehicles = [
+            {"license_plate": "3-A43783/39875", "driver_name": "Demshu Deme", "vehicle_type": "High bed", "location_name": "Top 6", "trip_state": "available"},
+            {"license_plate": "3-16658/34008", "driver_name": "Abdurazaq Dawud", "vehicle_type": "Truck Trailer", "location_name": "", "trip_state": "dispatched"},
+        ]
+        lines = [
+            {"plate": "3-A43783/39875", "trip_id": 8, "source": "expense", "label": "Fuel", "amount": 203919.8},
+            {"plate": "3-A43783/39875", "trip_id": 8, "source": "expense", "label": "Per Diem", "amount": 35000},
+            {"plate": "3-A43783/39875", "trip_id": 8, "source": "expense", "label": "Mobile Top-up", "amount": 24150},
+            {"plate": "3-A43783/39875", "trip_id": 8, "source": "request", "label": "Fuel", "amount": 999},
+            {"plate": "9-99999", "trip_id": 1, "source": "expense", "label": "Fuel", "amount": 5000},
+        ]
+        revenue = [
+            {"plate": "3-A43783/39875", "trip_id": 8, "source": "revenue_line", "amount": 12000, "note": "Car rental at Factory"},
+            {"plate": "3-A43783/39875", "trip_id": 8, "source": "receivable", "amount": 440000, "note": "Old contract"},
+            {"plate": "3-16658/34008", "trip_id": 9, "source": "receivable", "amount": 5000, "note": ""},
+            {"plate": "9-99999", "trip_id": 1, "source": "revenue_line", "amount": 9000, "note": "Other day"},
+        ]
+        report = build_operation_report(vehicles, lines, revenue)
+        self.assertEqual(len(report["rows"]), 2)
+        first = report["rows"][0]
+        self.assertEqual(first["vehicle_type"], "High bed")
+        self.assertEqual(first["route"], "Top 6")
+        self.assertEqual(first["fuel"], 203919.8)
+        self.assertEqual(first["per_diem"], 35000)
+        self.assertEqual(first["other"], 24150)
+        self.assertEqual(first["total_expensive"], 263069.8)
+        self.assertEqual(first["total_revenue"], 12000)
+        self.assertEqual(report["rows"][1]["route"], "On road")
+        self.assertEqual(report["rows"][1]["total_revenue"], 5000)
+        self.assertEqual(report["totals"]["revenue"], 17000)
+        self.assertEqual(report["revenue_note"], "Car rental at Factory")
+        self.assertNotIn(5000, [row["fuel"] for row in report["rows"]])
+
+    def test_saved_copy_keeps_assigned_vehicles_and_that_dates_totals(self):
+        locations = [
+            {"vehicle_plate": "16658-34008", "driver_name": "Abdurazaq Dawud", "supervisor_name": "Ketoran Tamana", "current_location_name": "Top 6", "state": "available"},
+            {"vehicle_plate": "16651-34001", "driver_name": "Other Driver", "supervisor_name": "Dawit Gelana", "current_location_name": "", "state": "dispatched"},
+        ]
+        built = operation_rows_from_saved(
+            "Ketoran Tamana",
+            locations,
+            {"1665834008": "SHACMAN"},
+            [{"plate_number": "16658-34008", "rent_amount": 440000, "daily_total_cost": 263069.8, "revenue_description": "Car rental"}],
+            [],
+        )
+        self.assertEqual(len(built["rows"]), 1)
+        self.assertEqual(built["rows"][0]["vehicle_type"], "SHACMAN")
+        self.assertEqual(built["rows"][0]["route"], "Top 6")
+        self.assertEqual(built["rows"][0]["total_revenue"], 440000)
+        self.assertEqual(built["rows"][0]["total_expensive"], 263069.8)
+        self.assertEqual(built["rows"][0]["fuel"], 0)
+        self.assertEqual(built["revenue_note"], "Car rental")
 
     def test_dashboard_drops_unscoped_company_aggregates(self):
         from app.core.scope import scope_dashboard

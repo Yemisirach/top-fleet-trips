@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import * as ExcelJS from "exceljs";
 import { saveAs } from "file-saver";
-import { fetchCachedJson, API_BASE } from "@/lib/api";
+import { fetchCachedJson, readCachedJson, API_BASE } from "@/lib/api";
 import { ethiopianLabel } from "@/lib/ethiopianDate";
 import { money } from "@/lib/formatters";
 import type { DailyProfit, DailyProfitRow } from "@/types/trip";
@@ -69,8 +69,32 @@ function remarkText(row: DailyProfitRow) {
   return String(row.remark ?? row.revenue_description ?? "").trim();
 }
 
+function titlePlace(value: string) {
+  return value.replace(/\w\S*/g, (word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase());
+}
+
+function summaryGroup(note: string) {
+  const place = note.replace(/^.*?\bfrom\s+/i, "").trim();
+  const parts = place.split(/\s+[-–]\s+|\s+to\s+/i).map((part) => part.trim()).filter(Boolean);
+  const origin = (parts[0] || "").toLowerCase();
+  const destination = parts.slice(1).join(" - ");
+  if (origin === "djibouti" || origin.startsWith("djibouti ")) {
+    const dest = destination || "any";
+    return {
+      key: `international:${dest.toLowerCase()}`,
+      label: `vehicles rental revenue from Djibouti - ${titlePlace(dest)}`,
+    };
+  }
+  return { key: "local", label: "local revenue" };
+}
+
 function vehicleKey(row: DailyProfitRow) {
   return String(row.plate_number || row.driver_name || "").trim().toLowerCase();
+}
+
+function plateKey(value?: string) {
+  const digits = String(value || "").replace(/\D/g, "");
+  return digits.replace(/^0+/, "") || digits;
 }
 
 function cellStyle(sheet: ExcelJS.Worksheet, cell: ExcelJS.Cell, bold = false, align: "center" | "left" = "center") {
@@ -84,7 +108,7 @@ function cellStyle(sheet: ExcelJS.Worksheet, cell: ExcelJS.Cell, bold = false, a
   };
 }
 
-export default function WeeklyReport() {
+export default function WeeklyReport({ plates }: { plates?: string[] } = {}) {
   const today = addisToday();
   const [start, setStart] = useState(shiftDate(today, -6));
   const [end, setEnd] = useState(today);
@@ -93,12 +117,20 @@ export default function WeeklyReport() {
   useEffect(() => {
     const dates = eachDate(start, end);
     let cancelled = false;
-    setDays(dates.map((gregorian) => ({ gregorian, rows: [] })));
+    setDays(dates.map((gregorian) => {
+      const saved = readCachedJson<DailyProfit>(`reports:weekly-day:v1:${gregorian}`);
+      return { gregorian, rows: storedRows(saved || null, gregorian) };
+    }));
     dates.forEach((gregorian) => {
       void fetchCachedJson<DailyProfit>(
         `${API_BASE}/reports/daily-profit?report_date=${gregorian}`,
         undefined,
-        { ttlMs: 60_000, cacheKey: `reports:weekly-day:v1:${gregorian}`, forceRefresh: true }
+        {
+          ttlMs: 60_000,
+          cacheKey: `reports:weekly-day:v1:${gregorian}`,
+          revalidate: true,
+          timeoutMs: 12_000,
+        }
       ).then((report) => {
         if (cancelled) return;
         setDays((current) => current.map((day) => (
@@ -120,9 +152,18 @@ export default function WeeklyReport() {
     };
   }, [start, end]);
 
+  const shown = useMemo(() => {
+    if (!plates) return days;
+    const allowed = new Set(plates.map((plate) => plateKey(plate)).filter(Boolean));
+    return days.map((day) => ({
+      ...day,
+      rows: day.rows.filter((row) => allowed.has(plateKey(row.plate_number))),
+    }));
+  }, [days, plates]);
+
   const incomeRows = useMemo(() => {
     const byVehicle = new Map<string, { driver: string; plate: string; revenue: number; cost: number; remarks: Set<string> }>();
-    days.forEach((day) => {
+    shown.forEach((day) => {
       day.rows.forEach((row) => {
         const key = vehicleKey(row);
         if (!key) return;
@@ -141,25 +182,34 @@ export default function WeeklyReport() {
       });
     });
     return Array.from(byVehicle.values()).sort((a, b) => a.driver.localeCompare(b.driver) || a.plate.localeCompare(b.plate));
-  }, [days]);
+  }, [shown]);
 
   const summaryRows = useMemo(() => {
-    const byRemark = new Map<string, { revenue: number; plates: Set<string> }>();
-    days.forEach((day) => {
+    const byRemark = new Map<string, { label: string; revenue: number; plates: Set<string>; details: Map<string, string> }>();
+    shown.forEach((day) => {
       day.rows.forEach((row) => {
         const note = remarkText(row);
         const revenue = amount(row.actual_daily_total_revenue);
         if (!note || !revenue) return;
-        const current = byRemark.get(note) || { revenue: 0, plates: new Set<string>() };
+        const group = summaryGroup(note);
+        const current = byRemark.get(group.key) || { label: group.label, revenue: 0, plates: new Set<string>(), details: new Map<string, string>() };
         current.revenue += revenue;
+        const plate = row.plate_number || "No plate";
         if (row.plate_number) current.plates.add(row.plate_number);
-        byRemark.set(note, current);
+        const detailKey = `${plate}|${note.toLowerCase()}`;
+        if (!current.details.has(detailKey)) current.details.set(detailKey, `${plate} — ${note}`);
+        byRemark.set(group.key, current);
       });
     });
-    return Array.from(byRemark.entries())
-      .map(([remark, value]) => ({ remark, revenue: value.revenue, vehicles: value.plates.size }))
-      .sort((a, b) => b.revenue - a.revenue || a.remark.localeCompare(b.remark));
-  }, [days]);
+    return Array.from(byRemark.values())
+      .map((value) => ({
+        remark: value.label,
+        revenue: value.revenue,
+        vehicles: value.plates.size,
+        details: Array.from(value.details.values()).sort((a, b) => a.localeCompare(b)),
+      }))
+      .sort((a, b) => (a.remark === "local revenue" ? 1 : 0) - (b.remark === "local revenue" ? 1 : 0) || b.revenue - a.revenue || a.remark.localeCompare(b.remark));
+  }, [shown]);
 
   const totals = useMemo(() => {
     const revenue = incomeRows.reduce((sum, row) => sum + row.revenue, 0);
@@ -205,7 +255,7 @@ export default function WeeklyReport() {
     income.columns = [{ width: 8 }, { width: 28 }, { width: 22 }, { width: 18 }, { width: 18 }, { width: 18 }, { width: 40 }];
 
     const daily = workbook.addWorksheet("Daily cost & revenue");
-    days.forEach((day) => {
+    shown.forEach((day) => {
       const dateRow = daily.addRow(["", `Date - ${ethiopianLabel(day.gregorian)}`, "", `Gregorian ${day.gregorian}`]);
       daily.mergeCells(`B${dateRow.number}:C${dateRow.number}`);
       cellStyle(daily, dateRow.getCell(2), true);
@@ -259,12 +309,13 @@ export default function WeeklyReport() {
     summaryHeader.eachCell((cell) => cellStyle(summary, cell, true));
     summaryRows.forEach((row) => {
       const added = summary.addRow([row.remark, blankZero(row.revenue), "", `${row.vehicles} vehicles`]);
-      added.eachCell((cell) => cellStyle(summary, cell));
+      added.eachCell((cell, col) => cellStyle(summary, cell, false, col === 1 ? "left" : "center"));
+      added.getCell(1).note = row.details.join("\n");
     });
     const revenueRow = summary.addRow(["Total Revenue", blankZero(totals.revenue), "", ""]);
     const expenseRow = summary.addRow(["Total Expenses", "", blankZero(totals.cost), blankZero(totals.cost)]);
     const profitRow = summary.addRow(["profit", "", totals.profit, ""]);
-    [revenueRow, expenseRow, profitRow].forEach((row) => row.eachCell((cell) => cellStyle(summary, cell, true)));
+    [revenueRow, expenseRow, profitRow].forEach((row) => row.eachCell((cell, col) => cellStyle(summary, cell, true, col === 1 ? "left" : "center")));
     summary.columns = [{ width: 62 }, { width: 18 }, { width: 18 }, { width: 18 }];
 
     const buffer = await workbook.xlsx.writeBuffer();
@@ -334,7 +385,7 @@ export default function WeeklyReport() {
         </div>
       </div>
 
-      {days.map((day) => {
+      {shown.map((day) => {
         const cost = day.rows.reduce((sum, row) => sum + amount(row.daily_total_cost), 0);
         const revenue = day.rows.reduce((sum, row) => sum + amount(row.actual_daily_total_revenue), 0);
         return (
@@ -404,26 +455,31 @@ export default function WeeklyReport() {
             <tbody>
               {summaryRows.map((row) => (
                 <tr key={row.remark}>
-                  <td style={box}>{row.remark}</td>
+                  <td className="weekly-summary-tip" style={nameBox}>
+                    {row.remark}
+                    <div className="weekly-summary-list" role="tooltip">
+                      {row.details.map((detail) => <div key={detail}>{detail}</div>)}
+                    </div>
+                  </td>
                   <td style={box}>{money(row.revenue)}</td>
                   <td style={box} />
                   <td style={box}>{row.vehicles} vehicles</td>
                 </tr>
               ))}
               <tr>
-                <td style={{ ...box, fontWeight: 700 }}>Total Revenue</td>
+                <td style={{ ...nameBox, fontWeight: 700 }}>Total Revenue</td>
                 <td style={{ ...box, fontWeight: 700 }}>{money(totals.revenue)}</td>
                 <td style={box} />
                 <td style={box} />
               </tr>
               <tr>
-                <td style={{ ...box, fontWeight: 700 }}>Total Expenses</td>
+                <td style={{ ...nameBox, fontWeight: 700 }}>Total Expenses</td>
                 <td style={box} />
                 <td style={{ ...box, fontWeight: 700 }}>{money(totals.cost)}</td>
                 <td style={{ ...box, fontWeight: 700 }}>{money(totals.cost)}</td>
               </tr>
               <tr>
-                <td style={{ ...box, fontWeight: 700 }}>profit</td>
+                <td style={{ ...nameBox, fontWeight: 700 }}>profit</td>
                 <td style={box} />
                 <td style={{ ...box, fontWeight: 700 }}>{money(totals.profit)}</td>
                 <td style={box} />

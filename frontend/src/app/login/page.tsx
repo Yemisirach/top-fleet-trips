@@ -3,7 +3,7 @@ import { useState, FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { Eye, EyeOff, Truck } from "lucide-react";
 import { useTheme } from "@/hooks/useTheme";
-import { fetchJson, API_BASE, storeFleetCopies, resetFleetCache } from "@/lib/api";
+import { fetchJson, API_BASE, storeFleetCopies, resetFleetCache, startLiveSync } from "@/lib/api";
 import { rememberFleetUser, type FleetUser } from "@/lib/scope";
 
 export default function LoginPage() {
@@ -27,11 +27,9 @@ export default function LoginPage() {
       } as RequestInit);
       await resetFleetCache();
       rememberFleetUser(result.user);
-      await Promise.race([
-        storeFleetCopies(),
-        new Promise((resolve) => window.setTimeout(resolve, 20_000)),
-      ]);
       router.push(result.user?.role === "supervisor" ? "/supervisor" : "/");
+      void storeFleetCopies().catch(() => undefined);
+      void startLiveSync(true);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Login failed");
     } finally {

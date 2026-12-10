@@ -6,7 +6,7 @@ import asyncio
 import logging
 from typing import Awaitable, Callable
 
-from app.core.database import AsyncSessionLocal
+from app.core.database import AsyncSessionLocal, database_port_open
 from app.core.server_cache import cache_mark_synced, cache_stored_at, cache_sync_status
 from app.core.settings import get_settings
 from app.routers.dashboard import get_full_dashboard
@@ -43,6 +43,12 @@ async def _refresh(name: str, cache_key: str, call: Callable[[object], Awaitable
 
 async def sync_fleet_store(source: str) -> dict:
     """Refresh saved copies with bounded concurrency, leaving pool capacity for reads."""
+    if not database_port_open():
+        status = cache_sync_status()
+        status["live"] = False
+        status["skipped"] = True
+        status["reason"] = "database host is not answering"
+        return status
     if _lock.locked() and source == "background":
         status = cache_sync_status()
         status["live"] = False
@@ -59,7 +65,7 @@ async def sync_fleet_store(source: str) -> dict:
             ("finance-weekly", "fleet:reports:finance-summary:v6:weekly:all::", lambda db: finance_summary_report(period="weekly", group_by="all", from_date=None, to_date=None, refresh=True, db=db)),
             ("finance-monthly", "fleet:reports:finance-summary:v6:monthly:all::", lambda db: finance_summary_report(period="monthly", group_by="all", from_date=None, to_date=None, refresh=True, db=db)),
             ("finance-yearly", "fleet:reports:finance-summary:v6:yearly:all::", lambda db: finance_summary_report(period="yearly", group_by="all", from_date=None, to_date=None, refresh=True, db=db)),
-            ("daily-profit", "fleet:reports:daily-profit:v16:today", lambda db: daily_profit_report(report_date=None, refresh=True, db=db)),
+            ("daily-profit", "fleet:reports:daily-profit:v27:today", lambda db: daily_profit_report(report_date=None, refresh=True, db=db, user=STORE_USER)),
             ("income", "fleet:reports:income-statement:v2", lambda db: income_statement_report(refresh=True, db=db)),
             ("trips", "fleet:trips:list:v1:0:500", lambda db: list_trips(skip=0, limit=500, refresh=True, db=db)),
             ("vehicles", "fleet:vehicles:list:v1:0:500", lambda db: list_vehicles(skip=0, limit=500, refresh=True, db=db)),

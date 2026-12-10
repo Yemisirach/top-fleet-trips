@@ -112,7 +112,7 @@ const TABS: { id: Tab; label: string }[] = [
 ];
 
 const todayIsoDate = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Addis_Ababa", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
-const PAYMENT_REQUESTS_CACHE_KEY = "reports:payment-requests:odoo-db-v6-trip";
+const PAYMENT_REQUESTS_CACHE_KEY = "reports:payment-requests:odoo-db-v7-approve";
 
 export default function ReportsPage() {
   const { theme, toggle } = useTheme();
@@ -324,15 +324,15 @@ export default function ReportsPage() {
       });
   }, [filterText, paymentFilterDate, paymentFilterState, paymentRequests]);
 
-  const approvedPaymentRequest = (pr: PaymentRequest) => {
+  const confirmedPaymentRequest = (pr: PaymentRequest) => {
     const state = String(pr.state || "").toLowerCase();
     if (state === "cancelled" || state === "canceled") return false;
-    return Boolean(pr.approved_on) || ["approved", "paid", "posted", "done"].includes(state);
+    return !pr.approved_on && !["approved", "paid", "posted", "done"].includes(state);
   };
 
   const paymentRequestStats = useMemo(() => {
     const rows = paymentSubtab === "daily-supervisor"
-      ? filteredPaymentRequests.filter(approvedPaymentRequest)
+      ? filteredPaymentRequests.filter(confirmedPaymentRequest)
       : filteredPaymentRequests;
     const total = rows.reduce((sum, pr) => sum + Number(pr.total_amount || 0), 0);
     return {
@@ -344,7 +344,7 @@ export default function ReportsPage() {
 
   const dailySupervisorRows = useMemo<DailySupervisorRow[]>(() => {
     return filteredPaymentRequests
-      .filter(approvedPaymentRequest)
+      .filter(confirmedPaymentRequest)
       .flatMap((pr) => requestLines(pr).map((line) => ({
         date: (pr.date || pr.approved_on || new Date().toISOString()).slice(0, 10),
         supervisor: pr.driver_name || pr.supervisor_name || pr.requester_name || "Unassigned",
@@ -437,7 +437,7 @@ export default function ReportsPage() {
     dateCell.font = { name: "Times New Roman", size: 11, italic: true };
     dateCell.alignment = { horizontal: "center", vertical: "middle" };
 
-    const headers = ["No", "Supervisor", "Plate number", "Route", "Item / Asked For", "Qty", "Asked Price", "Line Total", "REMARK"];
+    const headers = ["No", "Supervisor", "Plate number", "Route", "Item / Asked For", "Qty", "Asked Price", "Line Total", "Requested total", "REMARK"];
     const headerRow = sheet.addRow(headers);
     headerRow.eachCell((cell) => {
       cell.font = { name: "Times New Roman", size: 11, italic: false, bold: false };
@@ -447,25 +447,29 @@ export default function ReportsPage() {
     headerRow.height = 30;
 
     dailySupervisorRows.forEach((row, index) => {
+      const supervisorKey = row.supervisor || "Unassigned";
+      const firstOfDriver = index === 0 || (dailySupervisorRows[index - 1].supervisor || "Unassigned") !== supervisorKey;
+      const driverNo = dailySupervisorRows.slice(0, index + 1).filter((item, itemIndex) => itemIndex === 0 || (dailySupervisorRows[itemIndex - 1].supervisor || "Unassigned") !== (item.supervisor || "Unassigned")).length;
       const dataRow = sheet.addRow([
-        index + 1,
-        `${row.supervisor}\nRequested total: ${money(driverRequestedTotals.get(row.supervisor) || 0)}`,
+        firstOfDriver ? driverNo : "",
+        firstOfDriver ? row.supervisor : "",
         row.vehicle,
         row.route,
         paymentRequestItemLines(row.item, row.description).join("\n"),
         row.quantity,
         row.amount,
         row.lineTotal,
+        firstOfDriver ? (driverRequestedTotals.get(row.supervisor) || 0) : "",
         "",
       ]);
       dataRow.eachCell((cell, colNumber) => {
         cell.font = { name: "Times New Roman", size: 11 };
         cell.border = { top: {style:"thin"}, left: {style:"thin"}, bottom: {style:"thin"}, right: {style:"thin"} };
-        if ([7, 8].includes(colNumber)) {
+        if ([7, 8, 9].includes(colNumber)) {
           cell.alignment = { horizontal: "right", vertical: "middle" };
           cell.numFmt = "#,##0.00";
         } else if ([1, 2, 3, 4, 6].includes(colNumber)) {
-          cell.alignment = { horizontal: "center", vertical: "middle", wrapText: true };
+          cell.alignment = { horizontal: "center", vertical: "middle", wrapText: colNumber !== 6 };
         } else {
           cell.alignment = { horizontal: "left", vertical: "middle", wrapText: true };
         }
@@ -480,16 +484,39 @@ export default function ReportsPage() {
         while (end < dailySupervisorRows.length && keyOf(dailySupervisorRows[end]) === key) end += 1;
         if (end > start + 1) {
           sheet.mergeCells(4 + start, column, 3 + end, column);
-          sheet.getCell(4 + start, column).alignment = { horizontal: "center", vertical: "middle", wrapText: true };
+          sheet.getCell(4 + start, column).alignment = { horizontal: "center", vertical: "bottom", wrapText: true };
         }
         start = end;
       }
     };
+    mergeRepeated(1, (row) => row.supervisor || "Unassigned");
     mergeRepeated(2, (row) => row.supervisor || "Unassigned");
     mergeRepeated(3, (row) => `${row.supervisor}|${row.vehicle}`);
     mergeRepeated(4, (row) => `${row.supervisor}|${row.vehicle}|${row.route}`);
+    mergeRepeated(9, (row) => row.supervisor || "Unassigned");
+    let moneyStart = 0;
+    while (moneyStart < dailySupervisorRows.length) {
+      const key = dailySupervisorRows[moneyStart].supervisor || "Unassigned";
+      let moneyEnd = moneyStart + 1;
+      while (moneyEnd < dailySupervisorRows.length && (dailySupervisorRows[moneyEnd].supervisor || "Unassigned") === key) moneyEnd += 1;
+      const moneyCell = sheet.getCell(4 + moneyStart, 9);
+      moneyCell.alignment = { horizontal: "right", vertical: "bottom" };
+      moneyCell.numFmt = "#,##0.00";
+      moneyStart = moneyEnd;
+    }
+    let groupStart = 0;
+    while (groupStart < dailySupervisorRows.length) {
+      const key = dailySupervisorRows[groupStart].supervisor || "Unassigned";
+      let groupEnd = groupStart + 1;
+      while (groupEnd < dailySupervisorRows.length && (dailySupervisorRows[groupEnd].supervisor || "Unassigned") === key) groupEnd += 1;
+      const last = sheet.getRow(4 + groupEnd - 1);
+      last.eachCell((cell) => {
+        cell.border = { ...cell.border, bottom: { style: "medium", color: { argb: "FF061D71" } } };
+      });
+      groupStart = groupEnd;
+    }
 
-    const totalRow = sheet.addRow(["", "", "", "", "", "", "", "Total", dailySupervisorTotal]);
+    const totalRow = sheet.addRow(["", "", "", "", "", "", "", "Total", dailySupervisorTotal, ""]);
     sheet.mergeCells(`A${totalRow.number}:G${totalRow.number}`);
     const totalLabelCell = sheet.getCell(`H${totalRow.number}`);
     const totalValueCell = sheet.getCell(`I${totalRow.number}`);
@@ -507,9 +534,10 @@ export default function ReportsPage() {
       { width: 16 },
       { width: 24 },
       { width: 38 },
-      { width: 8 },
+      { width: 12 },
       { width: 14 },
       { width: 16 },
+      { width: 18 },
       { width: 28 },
     ];
 
@@ -1597,29 +1625,37 @@ export default function ReportsPage() {
                 <table className="fleet-table daily-supervisor-preview-table daily-report-preview-table" style={{ fontStyle: 'normal' }}>
                   <thead>
                     <tr>
-                      {["No", "Supervisor", "Plate number", "Route", "Item / Asked For", "Qty", "Asked Price", "Line Total", "REMARK"].map((h) => (
+                      {["No", "Supervisor", "Plate number", "Route", "Item / Asked For", "Qty", "Asked Price", "Line Total", "Requested total", "REMARK"].map((h) => (
                         <th key={h}>{h}</th>
                       ))}
                     </tr>
                   </thead>
                   <tbody>
                     {dailySupervisorRows.length === 0 ? (
-                      <tr><td colSpan={9} className="empty">No preview rows for this filter.</td></tr>
+                      <tr><td colSpan={10} className="empty">No preview rows for this filter.</td></tr>
                     ) : (
                       dailySupervisorRows.map((row, index, rows) => {
-                        const supervisorSpan = repeatedGroupSpan(rows, index, (item) => item.supervisor || "Unassigned");
+                        const supervisorKey = (item: DailySupervisorRow) => item.supervisor || "Unassigned";
+                        const supervisorSpan = repeatedGroupSpan(rows, index, supervisorKey);
                         const plateSpan = repeatedGroupSpan(rows, index, (item) => `${item.supervisor}|${item.vehicle}`);
                         const routeSpan = repeatedGroupSpan(rows, index, (item) => `${item.supervisor}|${item.vehicle}|${item.route}`);
+                        const driverNo = rows.slice(0, index + 1).filter((item, itemIndex) => repeatedGroupSpan(rows, itemIndex, supervisorKey) > 0).length;
+                        const groupEnd = index + 1 === rows.length || supervisorKey(rows[index + 1]) !== supervisorKey(row);
+                        const plateKey = `${row.supervisor}|${row.vehicle}`;
+                        const routeKey = `${plateKey}|${row.route}`;
+                        const plateEnd = index + 1 === rows.length || `${rows[index + 1].supervisor}|${rows[index + 1].vehicle}` !== plateKey;
+                        const routeEnd = index + 1 === rows.length || `${rows[index + 1].supervisor}|${rows[index + 1].vehicle}|${rows[index + 1].route}` !== routeKey;
                         return (
-                        <tr key={`${row.requestId}-${index}`}>
-                          <td className="daily-report-no" aria-label={`Row ${index + 1}`}>{index + 1}</td>
-                          {supervisorSpan > 0 && <td className="daily-report-span" rowSpan={supervisorSpan}>{row.supervisor || "Unassigned"}<div style={{ marginTop: 8, whiteSpace: "nowrap" }}>Requested total: {money(driverRequestedTotals.get(row.supervisor) || 0)}</div></td>}
-                          {plateSpan > 0 && <td className="daily-report-span" rowSpan={plateSpan}>{row.vehicle || "–"}</td>}
-                          {routeSpan > 0 && <td className="daily-report-span" rowSpan={routeSpan}>{row.route || "–"}</td>}
-                          <td>{paymentRequestItemLines(row.item, row.description).map((line, lineIndex) => <div key={lineIndex}>{line}</div>)}</td>
-                          <td className="daily-report-center">{row.quantity}</td>
+                        <tr key={`${row.requestId}-${index}`} className={groupEnd ? "driver-group-end" : undefined}>
+                          <td className="daily-report-no daily-report-number">{groupEnd ? driverNo : ""}</td>
+                          <td className="daily-report-span">{groupEnd ? (row.supervisor || "Unassigned") : ""}</td>
+                          <td className="daily-report-span">{plateEnd ? (row.vehicle || "–") : ""}</td>
+                          <td className="daily-report-span">{routeEnd ? (row.route || "–") : ""}</td>
+                          <td className="daily-report-item">{paymentRequestItemLines(row.item, row.description).map((line, lineIndex) => <div key={lineIndex}>{line}</div>)}</td>
+                          <td className="daily-report-center daily-report-number">{row.quantity}</td>
                           <td className="daily-report-money">{money(row.amount)}</td>
                           <td className="daily-report-money green">{money(row.lineTotal)}</td>
+                          <td className="daily-report-span daily-report-money">{groupEnd ? money(driverRequestedTotals.get(row.supervisor) || 0) : ""}</td>
                           <td></td>
                         </tr>
                         );
@@ -1632,6 +1668,7 @@ export default function ReportsPage() {
                         <td colSpan={7}></td>
                         <td className="daily-report-total-label">Total</td>
                         <td className="daily-report-total-value">{money(dailySupervisorTotal)}</td>
+                        <td></td>
                       </tr>
                     </tfoot>
                   )}

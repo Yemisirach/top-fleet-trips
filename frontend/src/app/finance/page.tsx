@@ -9,6 +9,7 @@ import BackButton from "@/components/navigation/BackButton";
 import FinanceSummaryPanel from "@/components/reports/FinanceSummaryPanel";
 import { sessionIsActive } from "@/lib/api";
 import { SyncButton } from "@/components/layout/LastSync";
+import HeaderActions from "@/components/layout/HeaderActions";
 
 export default function FinancePage() {
   const { theme, toggle } = useTheme();
@@ -32,17 +33,15 @@ export default function FinancePage() {
         onCloseMobile={() => setMobileSidebarOpen(false)}
       />
       <div className="app-main" style={{ display: "flex", flexDirection: "column", height: "100vh", overflowY: "hidden" }}>
-        <header className="fleet-topbar" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-            <button className="btn md-hidden" onClick={() => setMobileSidebarOpen(true)} aria-label="Open menu">
-              <Menu size={18} />
-            </button>
-            <div>
-              <div style={{ fontWeight: 900, fontSize: 20 }}>Finance Summary</div>
-              <div style={{ color: "var(--muted)", fontSize: 13 }}>Receivable is counted once, on the latest trip</div>
-            </div>
+        <header className="fleet-topbar page-head">
+          <button className="btn md-hidden" onClick={() => setMobileSidebarOpen(true)} aria-label="Open menu">
+            <Menu size={18} />
+          </button>
+          <div className="page-head-title">
+            <div style={{ fontWeight: 900, fontSize: 20 }}>Finance Summary</div>
+            <div style={{ color: "var(--muted)", fontSize: 13 }}>Receivable is counted once, on the latest trip</div>
           </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <HeaderActions>
             <BackButton />
             <SyncButton />
             <button className="btn" onClick={() => setRefreshKey((value) => value + 1)}><RefreshCw size={16} /> Refresh</button>
@@ -50,7 +49,7 @@ export default function FinancePage() {
               {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
               {theme === "dark" ? "Light" : "Dark"}
             </button>
-          </div>
+          </HeaderActions>
         </header>
         <div style={{ overflowY: "auto", padding: 24 }}>
           <FinanceSummaryPanel key={refreshKey} />

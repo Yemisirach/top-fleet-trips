@@ -48,7 +48,7 @@ export function useDashboard() {
       const snap = await fetchCachedJson<DashboardSnapshot>(
         `${API_BASE}/dashboard/full?mode=${activeMode}`,
         undefined,
-        { ttlMs: 6 * 60 * 60 * 1000, cacheKey, forceRefresh: force }
+        { ttlMs: 60_000, cacheKey, forceRefresh: force, revalidate: !force }
       );
       setData(scopeDashboard(snap, user));
     } catch (err) {
@@ -69,12 +69,27 @@ export function useDashboard() {
   }, [load]);
 
   useEffect(() => {
+    void load();
+  }, [load]);
+
+  useEffect(() => {
     const onUpdate = (event: Event) => {
       const detail = (event as CustomEvent<{ cacheKey?: string; data?: DashboardSnapshot }>).detail;
       if (detail?.cacheKey === DASHBOARD_CACHE_KEY && detail.data) setData(scopeDashboard(detail.data, user));
     };
+    const reloadSaved = () => {
+      void fetchCachedJson<DashboardSnapshot>(
+        `${API_BASE}/dashboard/full?mode=live`,
+        undefined,
+        { ttlMs: 60_000, cacheKey: DASHBOARD_CACHE_KEY, ignoreSaved: true, timeoutMs: 30_000 },
+      ).then((snap) => setData(scopeDashboard(snap, storedFleetUser() || user))).catch(() => undefined);
+    };
     window.addEventListener("fleet-cache-updated", onUpdate);
-    return () => window.removeEventListener("fleet-cache-updated", onUpdate);
+    window.addEventListener("fleet-live-synced", reloadSaved);
+    return () => {
+      window.removeEventListener("fleet-cache-updated", onUpdate);
+      window.removeEventListener("fleet-live-synced", reloadSaved);
+    };
   }, [user]);
 
   const allTrips: Trip[] = data.recent_journeys ?? [];

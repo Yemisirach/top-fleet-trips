@@ -330,7 +330,16 @@ async def fetch_trip_rows(
     conditions: list[str] = []
     params: dict[str, Any] = {}
     if activity_date:
-        conditions.append("(t.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :activity_date")
+        conditions.append("""EXISTS (
+            SELECT 1 FROM trip_receivable rr
+            WHERE rr.trip_id = t.id
+              AND COALESCE(rr.amount_due, 0) <> 0
+              AND (
+                (rr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :activity_date
+                OR (rr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :activity_date
+                OR (rr.date_created AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :activity_date
+              )
+        )""")
         params["activity_date"] = activity_date
     if plate:
         conditions.append("COALESCE(v.license_plate, '') ILIKE :plate")

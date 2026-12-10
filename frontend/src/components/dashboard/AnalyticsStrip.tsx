@@ -27,10 +27,42 @@ export type OverviewPeriod = "daily" | "weekly" | "month" | "yearly";
 
 const ADDIS_TIME_ZONE = "Africa/Addis_Ababa";
 
+function parsedTripDate(raw?: string | null): Date | null {
+  if (!raw) return null;
+  const text = String(raw).trim();
+  const day = text.slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(day) && text.length <= 10) {
+    const [year, month, date] = day.split("-").map(Number);
+    return new Date(Date.UTC(year, month - 1, date, 12));
+  }
+  const date = new Date(text.includes("T") ? text : text.replace(" ", "T"));
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
 function tripDate(trip: Trip): Date | null {
-  const raw = trip.departure_date || trip.create_date || trip.arrival_date;
-  const date = raw ? new Date(raw) : null;
-  return date && !Number.isNaN(date.getTime()) ? date : null;
+  return parsedTripDate(trip.departure_date || trip.create_date || trip.arrival_date);
+}
+
+function addisDayOf(raw?: string | null): string | null {
+  if (!raw) return null;
+  const text = String(raw).trim();
+  const day = text.slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(day) && text.length <= 10) return day;
+  const normalized = text.includes("T") ? text : text.replace(" ", "T");
+  const hasZone = /[zZ]|[+-]\d{2}:?\d{2}$/.test(normalized);
+  const date = new Date(hasZone ? normalized : `${normalized}Z`);
+  return Number.isNaN(date.getTime()) ? null : addisDayKey(date);
+}
+
+export function touchedOnAddisDay(trip: Trip, dayKey: string): boolean {
+  const stamps = [trip.create_date, trip.write_date];
+  for (const leg of trip.trips || []) stamps.push(leg.create_date, leg.write_date);
+  return stamps.some((value) => addisDayOf(value) === dayKey);
+}
+
+function tripDates(trip: Trip): Date[] {
+  const raw = [trip.departure_date, trip.create_date, trip.arrival_date];
+  return raw.map((value) => parsedTripDate(value)).filter((date): date is Date => Boolean(date));
 }
 
 function weekKey(date: Date): string {
@@ -100,12 +132,15 @@ export function overviewPeriodLabel(period: OverviewPeriod, focus = new Date()):
 }
 
 export function tripInCurrentPeriod(trip: Trip, period: OverviewPeriod, now = new Date()): boolean {
-  const date = tripDate(trip);
-  if (!date) return false;
-  if (period === "yearly") return addisParts(date).year === addisParts(now).year;
-  if (period === "month") return addisMonthKey(date) === addisMonthKey(now);
-  if (period === "weekly") return addisWeekKey(date) === addisWeekKey(now);
-  return addisDayKey(date) === addisDayKey(now);
+  if (period === "daily") return touchedOnAddisDay(trip, addisDayKey(now));
+  const dates = tripDates(trip);
+  if (!dates.length) return false;
+  return dates.some((date) => {
+    if (period === "yearly") return addisParts(date).year === addisParts(now).year;
+    if (period === "month") return addisMonthKey(date) === addisMonthKey(now);
+    if (period === "weekly") return addisWeekKey(date) === addisWeekKey(now);
+    return addisDayKey(date) === addisDayKey(now);
+  });
 }
 
 function periodSeries(
@@ -361,12 +396,16 @@ export default function AnalyticsStrip({ data, trips, paymentRequests = [], dail
   const journeyExpense = periodTrips.reduce((sum, trip) => sum + Number(trip.total_expense || 0), 0);
   const paymentExpense = paymentRequests
     .filter((request) => String(request.state || "").toLowerCase() !== "cancelled")
-    .filter((request) => tripInCurrentPeriod({ departure_date: request.date || request.approved_on } as Trip, period, focus))
+    .filter((request) => tripInCurrentPeriod({
+      departure_date: request.date || request.approved_on,
+      create_date: request.date,
+      write_date: request.approved_on || request.date,
+    } as Trip, period, focus))
     .reduce((sum, request) => sum + requestExpenseAmount(request), 0);
-  const useDailyReport = period === "daily";
-  const periodRevenue = useDailyReport ? Number(dailyTotals?.revenue_total || 0) : journeyRevenue;
-  const periodExpense = useDailyReport ? Number(dailyTotals?.cost_total || 0) : (journeyExpense || paymentExpense);
-  const periodProfit = useDailyReport ? Number(dailyTotals?.net_profit_total || 0) : periodRevenue - periodExpense;
+  const savedDaily = period === "daily" && dailyTotals ? dailyTotals : null;
+  const periodRevenue = savedDaily ? Number(savedDaily.revenue_total || 0) : journeyRevenue;
+  const periodExpense = savedDaily ? Number(savedDaily.cost_total || 0) : (journeyExpense || paymentExpense);
+  const periodProfit = periodRevenue - periodExpense;
   const periodRoutes = useMemo(() => {
     const routeTotals = new Map<string, { label: string; count: number; revenue: number }>();
     periodTrips.forEach((trip) => {

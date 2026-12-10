@@ -154,7 +154,7 @@ export default function GpsLocationList({
               <tr>
                 <th>Plate</th>
                 <th>Supervisor</th>
-                <th>Driver</th>
+                <th className="gps-pin-driver">Driver</th>
                 <th>Destination</th>
                 <th>Real location</th>
                 <th>Seen</th>
@@ -166,7 +166,7 @@ export default function GpsLocationList({
                 <tr key={row.key}>
                   <td><strong>{row.plate}</strong></td>
                   <td>{row.trip.supervisor_name || "Unassigned"}</td>
-                  <td>{row.trip.driver_name || "Unassigned"}</td>
+                  <td className="gps-pin-driver">{row.trip.driver_name || "Unassigned"}</td>
                   <td>{row.trip.destination_name || "–"}</td>
                   <td>
                     <PlaceName

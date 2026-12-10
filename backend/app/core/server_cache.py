@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Optional
 
 from app.core.settings import get_settings
 
@@ -13,18 +13,23 @@ except ImportError:  # pragma: no cover - optional runtime dependency
 
 
 CACHE_TTL_SECONDS = 60
+_client = None
 
 
 def _redis():
+    global _client
     if redis_client is None:
         return None
+    if _client is not None:
+        return _client
     try:
-        return redis_client.Redis.from_url(get_settings().redis_url, decode_responses=True)
+        _client = redis_client.Redis.from_url(get_settings().redis_url, decode_responses=True)
+        return _client
     except Exception:
         return None
 
 
-def cache_get(key: str) -> Any | None:
+def cache_get(key: str) -> Optional[Any]:
     redis = _redis()
     if redis is None:
         return None
@@ -35,7 +40,7 @@ def cache_get(key: str) -> Any | None:
         return None
 
 
-def cache_get_stale(key: str) -> Any | None:
+def cache_get_stale(key: str) -> Optional[Any]:
     return cache_get(f"{key}:stale")
 
 
@@ -62,10 +67,25 @@ def cache_del(key: str) -> None:
         return
 
 
+def cache_delete_prefix(prefix: str) -> int:
+    """Drop an old saved copy, including its stale twin."""
+    redis = _redis()
+    if redis is None or not prefix:
+        return 0
+    deleted = 0
+    try:
+        for key in redis.scan_iter(f"{prefix}*", count=200):
+            redis.delete(key)
+            deleted += 1
+    except Exception:
+        return deleted
+    return deleted
+
+
 LAST_SYNC_KEY = "fleet:server-last-sync"
 
 
-def cache_stored_at(key: str) -> str | None:
+def cache_stored_at(key: str) -> Optional[str]:
     redis = _redis()
     if redis is None:
         return None

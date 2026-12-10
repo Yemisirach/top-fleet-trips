@@ -3,7 +3,7 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import * as ExcelJS from "exceljs";
 import { saveAs } from "file-saver";
-import { fetchCachedJson, API_BASE } from "@/lib/api";
+import { fetchCachedJson, readCachedJson, API_BASE } from "@/lib/api";
 import { repeatedGroupSpan } from "@/lib/formatters";
 import {
   ETHIOPIAN_MONTHS,
@@ -331,21 +331,49 @@ function addSheet(
   ];
 }
 
-export default function YearlyReport() {
+function sameName(left?: string, right?: string) {
+  return (left || "").trim().toLowerCase() === (right || "").trim().toLowerCase();
+}
+
+function plateKey(value?: string) {
+  const digits = String(value || "").replace(/\D/g, "");
+  return digits.replace(/^0+/, "") || digits;
+}
+
+export default function YearlyReport({
+  supervisor,
+  plates,
+  period,
+}: {
+  supervisor?: string;
+  plates?: string[];
+  period?: "month" | "year";
+} = {}) {
   const today = gregorianToEthiopian(addisToday());
   const [year, setYear] = useState(today?.year || 2019);
-  const [month, setMonth] = useState<number | null>(today?.month || 1);
+  const [month, setMonth] = useState<number | null>(period === "year" ? null : (today?.month || 1));
   const [payload, setPayload] = useState<YearPayload | null>(null);
   const [readState, setReadState] = useState<"loading" | "ready" | "failed">("loading");
 
   useEffect(() => {
     if (year < 1900 || year > 2200) return;
     let cancelled = false;
-    setReadState("loading");
+    const saved = readCachedJson<YearPayload>(`reports:yearly-profit:v4:${year}`);
+    if (saved?.ethiopian_year === year) {
+      setPayload(saved);
+      setReadState("ready");
+    } else {
+      setReadState("loading");
+    }
     void fetchCachedJson<YearPayload>(
       `${API_BASE}/reports/yearly-profit?ethiopian_year=${year}`,
       undefined,
-      { ttlMs: 60_000, cacheKey: `reports:yearly-profit:v3:${year}`, forceRefresh: true }
+      {
+        ttlMs: 60_000,
+        cacheKey: `reports:yearly-profit:v4:${year}`,
+        revalidate: true,
+        timeoutMs: 12_000,
+      }
     ).then((data) => {
       if (!cancelled) {
         setPayload(data);
@@ -356,7 +384,7 @@ export default function YearlyReport() {
     });
     const onUpdate = (event: Event) => {
       const detail = (event as CustomEvent<{ cacheKey: string; data: YearPayload }>).detail;
-      if (!cancelled && detail?.cacheKey === `reports:yearly-profit:v3:${year}` && detail.data.ethiopian_year === year) {
+      if (!cancelled && detail?.cacheKey === `reports:yearly-profit:v4:${year}` && detail.data.ethiopian_year === year) {
         setPayload(detail.data);
         setReadState("ready");
       }
@@ -368,15 +396,22 @@ export default function YearlyReport() {
     };
   }, [year]);
 
-  const rows = payload?.ethiopian_year === year ? payload.rows : [];
-  const vehicles = payload?.ethiopian_year === year ? payload.vehicles || [] : [];
-  const headers = useMemo(() => periodHeaders(year, month), [year, month]);
-  const lines = useMemo(() => buildLines(rows, vehicles, year, month), [rows, vehicles, year, month]);
+  const activeMonth = period === "year" ? null : month;
+  const allowedPlates = useMemo(() => new Set((plates || []).map((plate) => plateKey(plate)).filter(Boolean)), [plates]);
+  const inScope = (name?: string, plate?: string) => {
+    if (!supervisor && !plates) return true;
+    if (supervisor && sameName(name, supervisor)) return true;
+    return Boolean(plates && allowedPlates.has(plateKey(plate)));
+  };
+  const rows = (payload?.ethiopian_year === year ? payload.rows : []).filter((row) => inScope(row.supervisor_name, row.plate_number));
+  const vehicles = (payload?.ethiopian_year === year ? payload.vehicles || [] : []).filter((row) => inScope(row.supervisor_name, row.plate_number));
+  const headers = useMemo(() => periodHeaders(year, activeMonth), [year, activeMonth]);
+  const lines = useMemo(() => buildLines(rows, vehicles, year, activeMonth), [rows, vehicles, year, activeMonth]);
   const rangeLabel = payload
     ? `Database Gregorian ${payload.gregorian_start} to ${payload.gregorian_end}`
     : "";
-  const title = month
-    ? `${ETHIOPIAN_MONTHS[month - 1]} ${year} E.C Report payment for vehicle`
+  const title = activeMonth
+    ? `${ETHIOPIAN_MONTHS[activeMonth - 1]} ${year} E.C Report payment for vehicle`
     : `${year} E.C Yearly Report payment for vehicle`;
 
   const download = async () => {
@@ -447,14 +482,16 @@ export default function YearlyReport() {
           Download sheet
         </button>
       </div>
+      {period !== "year" && (
       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-        <button type="button" className={`report-tab${month === null ? " active" : ""}`} onClick={() => setMonth(null)}>Year</button>
+        {period !== "month" && <button type="button" className={`report-tab${month === null ? " active" : ""}`} onClick={() => setMonth(null)}>Year</button>}
         {ETHIOPIAN_MONTHS.map((name, index) => (
           <button key={name} type="button" className={`report-tab${month === index + 1 ? " active" : ""}`} onClick={() => setMonth(index + 1)}>
             {name}
           </button>
         ))}
       </div>
+      )}
       {payload?._warning && <div className="login-error">{payload._warning}</div>}
       <div className="yearly-sheet-scroll" style={{ flex: 1, minHeight: 0, maxHeight: "none" }}>
         <table className="yearly-sheet" style={{ fontStyle: "normal" }}>

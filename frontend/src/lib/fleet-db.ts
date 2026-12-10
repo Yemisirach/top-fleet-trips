@@ -46,6 +46,19 @@ export async function idbAll(): Promise<FleetCopy[]> {
   return rows;
 }
 
+export async function idbDelete(keys: string[]): Promise<void> {
+  if (!keys.length) return;
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE, "readwrite");
+    const store = tx.objectStore(STORE);
+    keys.forEach((key) => store.delete(key));
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+}
+
 export async function idbClear(): Promise<void> {
   const db = await openDb();
   await new Promise<void>((resolve, reject) => {

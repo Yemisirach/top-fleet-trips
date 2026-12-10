@@ -15,16 +15,13 @@ from contextlib import asynccontextmanager, suppress
 from app.core.auth import user_from_request
 from app.routers import auth, catalog, dashboard, health, integrations, reports, trips, vehicles, journeys
 from app.routers import fleet_sync, supervisor
-from app.services.fleet_store import store_loop
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    task = asyncio.create_task(store_loop())
+    # The PM2 store loop refreshes the saved copy. Do not also run it inside
+    # the API process: that fills the connection pool and freezes live reads.
     yield
-    task.cancel()
-    with suppress(asyncio.CancelledError):
-        await task
 
 
 app = FastAPI(title="Fleet Trips API", version="0.1.0", lifespan=lifespan)
@@ -80,9 +77,14 @@ def _supervisor_blocked(path: str) -> bool:
         "/api/auth/me", "/api/fleet/sync", "/api/fleet/sync-status", "/api/fleet/shared-copy",
         "/api/dashboard/full", "/api/dashboard/mayet/vehicles", "/api/dashboard/gps-places",
         "/api/reports/current-location", "/api/reports/current-location-summary",
+        "/api/reports/payment-requests", "/api/reports/daily-profit", "/api/reports/yearly-profit",
         "/api/supervisor/daily-report",
     }
-    return path.rstrip("/") not in allowed and not path.startswith(("/api/dashboard/gps/", "/api/dashboard/vehicle-history/"))
+    return path.rstrip("/") not in allowed and not path.startswith((
+        "/api/dashboard/gps/",
+        "/api/dashboard/vehicle-history/",
+        "/api/supervisor/",
+    ))
 
 
 

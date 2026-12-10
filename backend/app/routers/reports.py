@@ -14,7 +14,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import require_manager, require_user
-from app.core.scope import scope_location_rows, scope_location_summary
+from app.core.scope import assigned_plate_keys, names_match, row_assigned, scope_location_rows, scope_location_summary, supervisor_name
 from app.core.server_cache import cache_del, cache_get, cache_get_stale, cache_set
 from app.core.database import AsyncSessionLocal, get_session
 from app.services.journey_assembly import fetch_vehicle_location_rows
@@ -259,6 +259,17 @@ def _apply_actual(row: dict, revenue_key: str = "actual_daily_total_revenue") ->
     row["daily_net_profit"] = row["actual_net_profit"]
 
 
+def _scope_year(payload: dict, user: dict) -> dict:
+    """Supervisors get their own vehicles, not the company yearly report."""
+    name = supervisor_name(user)
+    if not name:
+        return payload
+    scoped = dict(payload)
+    scoped["vehicles"] = [row for row in payload.get("vehicles") or [] if names_match(row.get("supervisor_name"), name)]
+    scoped["rows"] = [row for row in payload.get("rows") or [] if names_match(row.get("supervisor_name"), name)]
+    return scoped
+
+
 def _apply_year_edits(payload: dict) -> dict:
     by_day = {}
     for row in payload.get("rows", []):
@@ -272,12 +283,20 @@ def _apply_year_edits(payload: dict) -> dict:
     return payload
 
 
+def _stored_revenue(row: dict) -> float:
+    if row.get("rent_amount") is not None:
+        return _as_float(row.get("rent_amount"))
+    return _as_float(row.get("actual_daily_total_revenue"))
+
+
 def _daily_profit_totals(rows: list[dict]) -> dict:
     for row in rows:
-        _apply_actual(row)
-    posted = [row for row in rows if row.get("receivable_posted")]
+        stored = _stored_revenue(row)
+        row["rent_amount"] = stored
+        row["actual_daily_total_revenue"] = stored
+        row["actual_net_profit"] = stored
+        row["daily_net_profit"] = stored
     pending = [row for row in rows if not row.get("receivable_posted")]
-    posted_profit = sum(row["actual_net_profit"] for row in posted)
     actual_nums = []
     for r in rows:
         val = r.get("actual")
@@ -286,17 +305,18 @@ def _daily_profit_totals(rows: list[dict]) -> dict:
                 actual_nums.append(float(str(val).replace(",", "").strip()))
             except (ValueError, TypeError):
                 pass
+    revenue = sum(_stored_revenue(row) for row in rows)
     return {
         "vehicle_count": len(rows),
-        "rent_total": sum(row.get("rent_amount", row["actual_daily_total_revenue"]) for row in rows),
-        "cost_total": sum(row["daily_total_cost"] for row in rows),
-        "revenue_total": sum(row["actual_daily_total_revenue"] for row in rows),
+        "rent_total": revenue,
+        "cost_total": sum(_as_float(row.get("daily_total_cost")) for row in rows),
+        "revenue_total": revenue,
         "actual_total": sum(actual_nums) if actual_nums else 0,
         "unconfirmed_total": sum(row.get("unconfirmed_amount") or 0 for row in rows),
-        "net_profit_total": sum(row["actual_net_profit"] for row in rows),
-        "daily_net_profit_total": sum(row["actual_net_profit"] for row in rows),
+        "net_profit_total": revenue,
+        "daily_net_profit_total": revenue,
         "pending_trip_count": len(pending),
-        "pending_cost_total": sum(row["daily_total_cost"] for row in pending),
+        "pending_cost_total": sum(_as_float(row.get("daily_total_cost")) for row in pending),
     }
 
 
@@ -318,7 +338,7 @@ async def current_location_report(
 ) -> list[dict]:
     cache_key = "fleet:reports:current-location:v3"
     if not refresh:
-        cached = cache_get(cache_key) or cache_get_stale(cache_key)
+        cached = cache_get(cache_key)
         if cached is not None:
             return scope_location_rows(cached, user)
 
@@ -365,7 +385,7 @@ async def current_location_summary_report(
 ) -> dict:
     cache_key = "fleet:reports:current-location-summary:v4"
     if not refresh:
-        cached = cache_get(cache_key) or cache_get_stale(cache_key)
+        cached = cache_get(cache_key)
         if cached is not None:
             return scope_location_summary(cached, user)
 
@@ -417,18 +437,62 @@ async def current_location_summary_report(
         raise HTTPException(status_code=503, detail="Live Odoo DB timed out.")
 
 
+def _scope_payment_rows(rows, user: dict):
+    if not isinstance(rows, list) or not supervisor_name(user):
+        return rows
+    keys = assigned_plate_keys(user) or set()
+    scoped = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        plate = _plate_key(row.get("vehicle_plate"))
+        if keys:
+            if plate and plate in keys:
+                scoped.append(row)
+            continue
+        if row_assigned(row, user):
+            scoped.append(row)
+    return scoped
+
+
+def _plate_key(value) -> str:
+    return re.sub(r"\D", "", str(value or "")).lstrip("0") or re.sub(r"\D", "", str(value or ""))
+
+
+def _scope_daily_payload(payload: dict, user: dict) -> dict:
+    if not isinstance(payload, dict) or not supervisor_name(user):
+        return payload
+    keys = assigned_plate_keys(user) or set()
+    if not keys:
+        return payload
+    rows = []
+    for row in payload.get("rows") or []:
+        if not isinstance(row, dict):
+            continue
+        plate = _plate_key(row.get("plate_number") or row.get("vehicle_plate"))
+        if plate and plate in keys:
+            rows.append(row)
+    scoped = dict(payload)
+    scoped["rows"] = rows
+    scoped["totals"] = _daily_profit_totals(rows)
+    return scoped
+
+
 @router.get("/payment-requests")
-async def payment_request_report():
+async def payment_request_report(user: dict = Depends(require_user)):
     cache_key = "fleet:reports:payment-requests:v2-trip"
     cached = cache_get(cache_key)
     if cached is not None:
-        return cached
+        return _scope_payment_rows(cached, user)
     saved = cache_get_stale(cache_key)
     if saved is not None:
-        return JSONResponse(content=saved, headers={"X-Fleet-Saved": "1"})
+        return JSONResponse(content=_scope_payment_rows(saved, user), headers={"X-Fleet-Saved": "1"})
 
     async with AsyncSessionLocal() as db:
-        return await _load_payment_requests(db, cache_key)
+        rows = await _load_payment_requests(db, cache_key)
+        if isinstance(rows, JSONResponse):
+            return rows
+        return _scope_payment_rows(rows, user)
 
 
 async def _load_payment_requests(db: AsyncSession, cache_key: str) -> list[dict]:
@@ -920,7 +984,7 @@ async def finance_summary_report(
 ) -> dict:
     cache_key = f"fleet:reports:finance-summary:v6:{period}:{group_by}:{from_date or ''}:{to_date or ''}"
     if not refresh:
-        cached = cache_get(cache_key) or cache_get_stale(cache_key)
+        cached = cache_get(cache_key)
         if cached is not None:
             return cached
 
@@ -1221,7 +1285,7 @@ async def finance_cards_report(
 ) -> dict:
     cache_key = f"fleet:reports:finance-cards:v4:{as_of or 'today'}"
     if not refresh:
-        cached = cache_get(cache_key) or cache_get_stale(cache_key)
+        cached = cache_get(cache_key)
         if cached is not None:
             return cached
 
@@ -1427,31 +1491,28 @@ async def daily_profit_report(
     report_date: Optional[date] = Query(None),
     refresh: bool = Query(False),
     db: AsyncSession = Depends(get_session),
+    user: dict = Depends(require_user),
 ) -> dict:
-    requested = report_date.isoformat() if report_date else None
-    cache_key = f"fleet:reports:daily-profit:v16:{requested or 'today'}"
-    lookup_keys = [cache_key]
-    if requested is None or requested == datetime.now(ZoneInfo("Africa/Addis_Ababa")).date().isoformat():
-        lookup_keys.append("fleet:reports:daily-profit:v16:today")
+    addis_today = datetime.now(ZoneInfo("Africa/Addis_Ababa")).date()
+    if report_date is None:
+        report_date = addis_today
+    requested = report_date.isoformat()
+    cache_key = f"fleet:reports:daily-profit:v27:{requested}"
+    today_key = "fleet:reports:daily-profit:v27:today"
     if not refresh:
-        for key in lookup_keys:
-            cached = cache_get(key) or cache_get_stale(key)
-            if cached is not None:
-                target_date = requested or cached.get("report_date") or datetime.now(ZoneInfo("Africa/Addis_Ababa")).date().isoformat()
-                custom_map = get_custom_entries(target_date)
-                if custom_map and isinstance(cached.get("rows"), list):
-                    for r in cached["rows"]:
-                        rk = r.get("row_key") or f"{r.get('plate_number')}:{r.get('trip_id') or r.get('no')}"
-                        r["row_key"] = rk
-                        c = custom_map.get(rk) or custom_map.get(f"trip:{r.get('trip_id')}")
-                        if c:
-                            r["actual"] = c.get("actual")
-                            if c.get("remark") is not None:
-                                r["remark"] = c.get("remark")
-                    cached["totals"] = _daily_profit_totals(cached["rows"])
-                return cached
+        cached = cache_get(cache_key)
+        if cached is None and report_date == addis_today:
+            cached = cache_get(today_key)
+        if cached is None:
+            cached = cache_get_stale(cache_key) or (cache_get_stale(today_key) if report_date == addis_today else None)
+        if cached is not None:
+            scoped = _scope_daily_payload(cached, user or {})
+            if isinstance(scoped, dict) and isinstance(scoped.get("rows"), list):
+                scoped["totals"] = _daily_profit_totals(scoped["rows"])
+            return scoped
 
-    rows_result = await db.execute(text("""
+    try:
+        rows_result = await db.execute(text("""
         WITH vehicle_latest_trip AS (
             SELECT DISTINCT ON (vehicle_id)
                 vehicle_id,
@@ -1518,21 +1579,69 @@ async def daily_profit_report(
                 true AS moved
             FROM moved_recv m
         ),
+        latest_recv_line AS (
+            SELECT DISTINCT ON (rrl.trip_revenue_line_id)
+                rrl.trip_revenue_line_id,
+                rrl.total,
+                rrl.description,
+                rrl.create_date,
+                rrl.write_date
+            FROM trip_receivable_line rrl
+            WHERE rrl.trip_revenue_line_id IS NOT NULL
+            ORDER BY rrl.trip_revenue_line_id, rrl.write_date DESC NULLS LAST, rrl.id DESC
+        ),
+        day_receivable AS (
+            SELECT trip_id, COALESCE(SUM(amount_due), 0) AS amount
+            FROM (
+                SELECT DISTINCT ON (rr.trip_id, COALESCE(line.revenue_line_id, -rr.id))
+                    rr.trip_id,
+                    rr.amount_due
+                FROM trip_receivable rr
+                LEFT JOIN LATERAL (
+                    SELECT rrl.trip_revenue_line_id AS revenue_line_id
+                    FROM trip_receivable_line rrl
+                    WHERE rrl.receivable_id = rr.id
+                      AND rrl.trip_revenue_line_id IS NOT NULL
+                    ORDER BY rrl.id
+                    LIMIT 1
+                ) line ON true
+                WHERE COALESCE(rr.amount_due, 0) <> 0
+                  AND lower(COALESCE(rr.state, '')) = 'confirmed'
+                  AND (
+                    (rr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
+                    OR (rr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
+                    OR (rr.date_created AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
+                  )
+                ORDER BY rr.trip_id,
+                         COALESCE(line.revenue_line_id, -rr.id),
+                         rr.write_date DESC NULLS LAST,
+                         rr.id DESC
+            ) once_per_line
+            GROUP BY trip_id
+        ),
+        day_revenue_line AS (
+            SELECT DISTINCT ON (rl.trip_id)
+                rl.trip_id,
+                COALESCE(lrl.total, rl.total_revenue, 0) AS amount
+            FROM trip_revenue_line rl
+            JOIN trip_trip t ON t.id = rl.trip_id
+            LEFT JOIN latest_recv_line lrl ON lrl.trip_revenue_line_id = rl.id
+            WHERE false
+            ORDER BY rl.trip_id, COALESCE(lrl.write_date, rl.write_date) DESC NULLS LAST, rl.id DESC
+        ),
         revenue AS (
             SELECT
-                trip_id,
-                COALESCE(SUM(amount_due), 0) AS amount,
-                COALESCE(SUM(
-                    CASE
-                        WHEN LOWER(COALESCE(state, '')) NOT IN ('confirmed', 'approved', 'paid', 'done', 'posted', 'reconciled')
-                        THEN amount_due
-                        ELSE 0
-                    END
-                ), 0) AS unconfirmed_amount,
-                MAX(customer_name) AS customer_name,
-                BOOL_OR(moved) AS revenue_moved
-            FROM attributed_receivable
-            GROUP BY trip_id
+                touched.trip_id,
+                COALESCE(SUM(touched.amount), 0) AS amount,
+                0::numeric AS unconfirmed_amount,
+                NULL::text AS customer_name,
+                false AS revenue_moved
+            FROM (
+                SELECT trip_id, amount FROM day_receivable
+                UNION ALL
+                SELECT trip_id, amount FROM day_revenue_line
+            ) touched
+            GROUP BY touched.trip_id
         ),
         expense_requests AS (
             SELECT
@@ -1544,23 +1653,53 @@ async def daily_profit_report(
             GROUP BY pr.trip_id
         ),
         expenses AS (
-            SELECT
-                trip_id,
-                COALESCE(SUM(COALESCE(total_expense, amount * COALESCE(quantity, 1), 0)), 0) AS amount
-            FROM trip_expense_line
+            SELECT trip_id, COALESCE(SUM(amount), 0) AS amount
+            FROM (
+                SELECT pr.trip_id, COALESCE(pr.amount_birr, pr.amount, 0) AS amount
+                FROM payment_request pr
+                WHERE COALESCE(pr.amount_birr, pr.amount, 0) <> 0
+                  AND (
+                    (pr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
+                    OR (pr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
+                  )
+                UNION ALL
+                SELECT el.trip_id, COALESCE(el.total_expense, 0)
+                FROM trip_expense_line el
+                WHERE (
+                    (el.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
+                    OR (el.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM payment_request pr
+                    WHERE pr.trip_id = el.trip_id
+                      AND COALESCE(pr.amount_birr, pr.amount, 0) <> 0
+                      AND (
+                        (pr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
+                        OR (pr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
+                      )
+                  )
+            ) erp_cost
             GROUP BY trip_id
         ),
         revenue_notes AS (
-            SELECT
-                trip_id,
-                string_agg(DISTINCT NULLIF(btrim(description), ''), ' · ') AS revenue_description
-            FROM trip_revenue_line
-            GROUP BY trip_id
+            SELECT rr.trip_id,
+                NULLIF(string_agg(DISTINCT NULLIF(btrim(COALESCE(rrl.description, rl.description)), ''), ' · '), '') AS revenue_description
+            FROM trip_receivable rr
+            JOIN trip_receivable_line rrl ON rrl.receivable_id = rr.id
+            LEFT JOIN trip_revenue_line rl ON rl.id = rrl.trip_revenue_line_id
+            WHERE lower(COALESCE(rr.state, '')) = 'confirmed'
+              AND COALESCE(rr.amount_due, 0) <> 0
+              AND (
+                (rr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
+                OR (rr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
+                OR (rr.date_created AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
+              )
+            GROUP BY rr.trip_id
         ),
         trip_rows AS (
             SELECT
                 t.id AS trip_id,
-                COALESCE(t.departure_date, t.create_date)::date AS trip_day,
+                CAST(:report_date AS date) AS trip_day,
                 driver.name AS driver_name,
                 v.license_plate AS plate_number,
                 departure.name AS departure_name,
@@ -1586,8 +1725,7 @@ async def daily_profit_report(
             LEFT JOIN revenue r ON r.trip_id = t.id
             LEFT JOIN expenses e ON e.trip_id = t.id
             LEFT JOIN revenue_notes notes ON notes.trip_id = t.id
-            WHERE COALESCE(t.departure_date, t.create_date) IS NOT NULL
-              AND (COALESCE(r.amount, 0) <> 0 OR COALESCE(e.amount, 0) <> 0)
+            WHERE COALESCE(r.amount, 0) <> 0 OR COALESCE(e.amount, 0) <> 0
         ),
         created_requests AS (
             SELECT
@@ -1675,6 +1813,20 @@ async def daily_profit_report(
         ORDER BY no
         LIMIT 500
     """), {"report_date": report_date})
+    except Exception:
+        saved = cache_get_stale(cache_key) or (cache_get_stale(today_key) if report_date == addis_today else None)
+        if saved is None:
+            saved = cache_get_stale(f"fleet:reports:daily-profit:v22:{requested}") or (
+                cache_get_stale("fleet:reports:daily-profit:v22:today") if report_date == addis_today else None
+            )
+        if isinstance(saved, dict):
+            saved = dict(saved)
+            saved["_warning"] = "Showing the saved copy. The live database did not answer."
+            scoped = _scope_daily_payload(saved, user or {})
+            if isinstance(scoped, dict) and isinstance(scoped.get("rows"), list):
+                scoped["totals"] = _daily_profit_totals(scoped["rows"])
+            return scoped
+        raise
     custom_map = get_custom_entries(requested or datetime.now(ZoneInfo("Africa/Addis_Ababa")).date().isoformat())
     rows = []
     for row in rows_result.fetchall():
@@ -1682,14 +1834,15 @@ async def daily_profit_report(
         unconfirmed = _as_float(row.unconfirmed_amount)
         cost = _as_float(row.cost_total)
         receivable_posted = revenue > 0
-        profit = revenue - cost
+        profit = revenue
         route_parts = [part for part in (row.departure_name, row.destination_name) if part]
         route = "-".join(route_parts) if route_parts else ""
         note = ""
         row_key = f"{row.plate_number}:{row.trip_id}" if row.trip_id else f"{row.plate_number}:{row.no}"
         custom = custom_map.get(row_key) or custom_map.get(f"trip:{row.trip_id}") or {}
         actual_val = custom.get("actual")
-        remark_val = custom.get("remark") if custom.get("remark") is not None else (row.revenue_description or "")
+        stored_remark = str(custom.get("remark") or "").strip()
+        remark_val = stored_remark or (row.revenue_description or "")
 
         rows.append({
             "no": row.no,
@@ -1731,7 +1884,12 @@ async def daily_profit_report(
         "totals": _daily_profit_totals(rows),
     }
     cache_set(cache_key, response)
-    return response
+    if report_date == datetime.now(ZoneInfo("Africa/Addis_Ababa")).date():
+        cache_set("fleet:reports:daily-profit:v27:today", response)
+    scoped = _scope_daily_payload(response, user or {})
+    if isinstance(scoped, dict) and isinstance(scoped.get("rows"), list):
+        scoped["totals"] = _daily_profit_totals(scoped["rows"])
+    return scoped
 
 
 class DailyProfitCustomUpdate(BaseModel):
@@ -1798,9 +1956,9 @@ async def save_daily_profit_custom_data(
         count = 1
 
     custom_map = get_custom_entries(report_date)
-    keys = [f"fleet:reports:daily-profit:v16:{report_date}"]
+    keys = [f"fleet:reports:daily-profit:v27:{report_date}"]
     if report_date == datetime.now(ZoneInfo("Africa/Addis_Ababa")).date().isoformat():
-        keys.append("fleet:reports:daily-profit:v16:today")
+        keys.append("fleet:reports:daily-profit:v27:today")
     for ckey in keys:
         cached = cache_get(ckey) or cache_get_stale(ckey)
         if cached and isinstance(cached.get("rows"), list):
@@ -1831,16 +1989,14 @@ async def yearly_profit_report(
     db: AsyncSession = Depends(get_session),
     user: dict = Depends(require_user),
 ) -> dict:
-    if user.get("role") == "supervisor":
-        raise HTTPException(status_code=403, detail="Supervisors cannot open this report")
     if ethiopian_year < 1900 or ethiopian_year > 2200:
         raise HTTPException(status_code=400, detail="Ethiopian year is out of range")
     start, end = _ethiopian_year_bounds(ethiopian_year)
-    cache_key = f"fleet:reports:yearly-profit:v3:{ethiopian_year}"
+    cache_key = f"fleet:reports:yearly-profit:v4:{ethiopian_year}"
     if not refresh:
-        cached = cache_get(cache_key) or cache_get_stale(cache_key)
+        cached = cache_get(cache_key)
         if cached is not None:
-            return _apply_year_edits(cached)
+            return _scope_year(_apply_year_edits(cached), user)
     try:
         vehicle_result = await db.execute(text("""
             SELECT
@@ -1851,7 +2007,7 @@ async def yearly_profit_report(
                 COALESCE(supervisor_partner.name, '') AS supervisor_name
             FROM fleet_vehicle v
             LEFT JOIN fleet_vehicle_model m ON v.model_id = m.id
-            LEFT JOIN hr_employee driver ON driver.id = v.driver_id
+            LEFT JOIN hr_employee driver ON driver.id = COALESCE(v.driver_id, v.employee)
             LEFT JOIN LATERAL (
                 SELECT fvs.user_id
                 FROM fleet_vehicle_supervisor fvs
@@ -1918,7 +2074,7 @@ async def yearly_profit_report(
         if isinstance(saved, dict):
             saved = dict(saved)
             saved["_warning"] = "Showing the saved copy. The live database did not answer."
-            return _apply_year_edits(saved)
+            return _scope_year(_apply_year_edits(saved), user)
         raise
     vehicles = []
     for row in vehicle_result.fetchall():
@@ -1951,7 +2107,7 @@ async def yearly_profit_report(
         "rows": rows,
     }
     cache_set(cache_key, response, ttl_seconds=60)
-    return _apply_year_edits(response)
+    return _scope_year(_apply_year_edits(response), user)
 
 
 @router.get("/income-statement")
@@ -2186,14 +2342,16 @@ async def _whatsapp_payment_text(db: AsyncSession) -> str:
 
 
 async def _current_location_report_text(db: AsyncSession) -> str:
-    loc_counts: dict[str, int] = {}
+    loc_plates: dict[str, list[str]] = {}
     rows = await fetch_vehicle_location_rows(db, limit=5000)
     for row in rows:
         location_name = row.get("location_name") or "Unknown"
-        loc_counts[location_name] = loc_counts.get(location_name, 0) + 1
+        plate = row.get("license_plate") or "-"
+        loc_plates.setdefault(location_name, []).append(plate)
     loc_lines = ["Current Location Report for all vehicles\n", "*Trailer Report*"]
-    for location_name, vehicle_count in sorted(loc_counts.items(), key=lambda item: _location_sort_key(item[0], item[1])):
-        loc_lines.append(f"{vehicle_count}    {location_name}")
+    for location_name, plates in sorted(loc_plates.items(), key=lambda item: _location_sort_key(item[0], len(item[1]))):
+        plates_str = ", ".join(plates)
+        loc_lines.append(f"{len(plates)}    {location_name}  [{plates_str}]")
     return "\n".join(loc_lines)
 
 

@@ -2,16 +2,17 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { Map, MapPin, Menu, Moon, Phone, Sun, Truck } from "lucide-react";
+import { FileText, Menu, Moon, Phone, Sun } from "lucide-react";
 import Sidebar, { WindowLogout } from "@/components/layout/Sidebar";
 import LastSyncLabel, { SyncButton } from "@/components/layout/LastSync";
 import { useFleetUser } from "@/hooks/useFleetUser";
 import { useTheme } from "@/hooks/useTheme";
 import { API_BASE, DASHBOARD_CACHE_KEY, fetchCachedJson, readCachedJson } from "@/lib/api";
-import { driverPhone, isSupervisor, trackerKey, scopeDashboard } from "@/lib/scope";
+import { driverPhone, isSupervisor, storedFleetUser, trackerKey, scopeDashboard } from "@/lib/scope";
 import { buildJourneyRoute, getOrderCount, stateLabel } from "@/lib/formatters";
 import type { DashboardSnapshot } from "@/types/dashboard";
-import SupervisorDailyReport from "@/components/reports/SupervisorDailyReport";
+import MergedLocationCopy from "@/components/reports/MergedLocationCopy";
+import SupervisorReports from "@/components/reports/SupervisorReports";
 import type { MayetVehicle } from "@/types/trip";
 
 interface GpsPlace {
@@ -26,14 +27,35 @@ export default function SupervisorPage() {
   const { theme, toggle } = useTheme();
   const user = useFleetUser();
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [journeyView, setJourneyView] = useState(false);
+  const [pageView, setPageView] = useState<"vehicles" | "journeys" | "daily">(() => {
+    if (typeof window === "undefined") return "vehicles";
+    const view = new URLSearchParams(window.location.search).get("view");
+    return view === "journeys" ? "journeys" : view === "daily" ? "daily" : "vehicles";
+  });
   const [data, setData] = useState<DashboardSnapshot>({});
   const [places, setPlaces] = useState<GpsPlace[]>([]);
   const [gpsVehicles, setGpsVehicles] = useState<MayetVehicle[]>([]);
 
+  const openView = (view: "vehicles" | "journeys" | "daily") => {
+    setPageView(view);
+    const next = view === "vehicles" ? "/supervisor" : `/supervisor?view=${view}`;
+    window.history.replaceState(null, "", next);
+  };
+
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    setJourneyView(params.get("view") === "journeys");
+    const apply = (view?: string | null) => {
+      const next = view ?? new URLSearchParams(window.location.search).get("view");
+      setPageView(next === "journeys" ? "journeys" : next === "daily" ? "daily" : "vehicles");
+    };
+    const onCustom = (event: Event) => apply((event as CustomEvent<string>).detail);
+    const onPop = () => apply();
+    apply();
+    window.addEventListener("popstate", onPop);
+    window.addEventListener("fleet-supervisor-view", onCustom);
+    return () => {
+      window.removeEventListener("popstate", onPop);
+      window.removeEventListener("fleet-supervisor-view", onCustom);
+    };
   }, []);
 
   useEffect(() => {
@@ -110,34 +132,34 @@ export default function SupervisorPage() {
   return (
     <div className="app-shell">
       <div className={`overlay${mobileOpen ? " open" : ""}`} onClick={() => setMobileOpen(false)} />
-      <Sidebar currentView={journeyView ? "trips" : "overview"} onViewChange={() => setMobileOpen(false)} mobileOpen={mobileOpen} />
+      <Sidebar currentView={pageView === "journeys" ? "trips" : pageView === "daily" ? "reports" : "overview"} onViewChange={() => setMobileOpen(false)} mobileOpen={mobileOpen} />
       <div className="app-main" style={{ minHeight: "100vh", display: "flex", flexDirection: "column" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "14px 20px", background: "var(--panel)", borderBottom: "1px solid var(--border)", flexWrap: "wrap" }}>
+        <div className="supervisor-topbar">
           <button className="btn md-hidden" onClick={() => setMobileOpen(true)} title="Open menu"><Menu size={18} /></button>
-          <div style={{ flex: "1 1 220px" }}>
-            <h1 style={{ margin: 0, fontSize: 18, fontWeight: 900 }}>{journeyView ? "Journeys" : name}</h1>
-            <div className="muted" style={{ fontSize: 13 }}>{journeyView ? "Assigned vehicle journeys" : "Assigned vehicles only"}</div>
+          <div className="supervisor-topbar-title">
+            <h1>{pageView === "journeys" ? "Journeys" : pageView === "daily" ? "Report" : name}</h1>
+            <div className="muted">{pageView === "journeys" ? "Assigned vehicle journeys" : pageView === "daily" ? "Daily, weekly, monthly, and yearly" : "Assigned vehicles only"}</div>
           </div>
-          <LastSyncLabel />
-          <SyncButton />
-          <button className="btn" onClick={toggle}>{theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}</button>
-          <WindowLogout />
+          <div className="supervisor-topbar-actions">
+            <LastSyncLabel />
+            <SyncButton />
+            <button className="btn" onClick={toggle}>{theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}</button>
+            <WindowLogout />
+          </div>
         </div>
         <div className="fleet-page" style={{ display: "grid", gap: 16 }}>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <Link className="btn" href="/location"><MapPin size={16} /> Current location</Link>
-            <Link className="btn primary" href="/map"><Map size={16} /> Map</Link>
-            <Link className="btn" href="/supervisor?view=journeys"><Truck size={16} /> Journeys</Link>
-          </div>
-          {!journeyView && isSupervisor(user) && <SupervisorDailyReport />}
-          <div className="muted">{rows.length} assigned vehicles · {journeys.length} journeys</div>
+          <MergedLocationCopy rows={rows} assignedOnly={isSupervisor(user)} />
+          {pageView === "daily" && (isSupervisor(user) || isSupervisor(storedFleetUser()) || !user) && (
+            <SupervisorReports plates={rows.map((row) => row.vehicle_plate || "").filter(Boolean)} />
+          )}
+          {pageView !== "daily" && <div className="muted">{rows.length} assigned vehicles · {journeys.length} journeys</div>}
           {!isSupervisor(user) && user && <p className="muted">This page is the supervisor home. Managers still use Overview.</p>}
-          {!journeyView && <div style={{ overflowX: "auto" }}>
-            <table className="fleet-table">
+          {pageView === "vehicles" && <div style={{ overflowX: "auto" }}>
+            <table className="fleet-table pin-scroll">
               <thead>
                 <tr>
                   <th>Vehicle</th>
-                  <th>Driver</th>
+                  <th className="pin-col">Driver</th>
                   <th>Current location</th>
                   <th>GPS location</th>
                   <th>Status</th>
@@ -152,7 +174,7 @@ export default function SupervisorPage() {
                   return (
                     <tr key={`${row.vehicle_id}-${row.trip_id}`}>
                       <td><strong>{plate}</strong></td>
-                      <td>{row.driver_name || "Unassigned"}</td>
+                      <td className="pin-col">{row.driver_name || "Unassigned"}</td>
                       <td>{row.current_location_name || row.current_location_note || "Pending"}</td>
                       <td>{gpsLabel(plate)}</td>
                       <td>{stateLabel(row.state)}</td>
@@ -173,16 +195,16 @@ export default function SupervisorPage() {
               </tbody>
             </table>
           </div>}
-          {journeyView && <section>
+          {pageView === "journeys" && <section>
             <h2 style={{ fontSize: 16, margin: "8px 0" }}>Assigned journeys</h2>
             <div className="muted" style={{ marginBottom: 8 }}>Same journey grouping as the main app: a journey starts at a TOP depot and ends when the vehicle returns. Trips inside that journey are counted, not listed as separate journeys.</div>
             <div style={{ overflowX: "auto" }}>
-              <table className="fleet-table">
+              <table className="fleet-table pin-scroll">
                 <thead>
                   <tr>
                     <th>Vehicle</th>
                     <th>Date</th>
-                    <th>Driver</th>
+                    <th className="pin-col">Driver</th>
                     <th>Journey</th>
                     <th>Current location</th>
                     <th>GPS location</th>
@@ -200,7 +222,7 @@ export default function SupervisorPage() {
                       <tr key={trip.id}>
                         <td><Link href={href}><strong>{plate || "—"}</strong></Link></td>
                         <td>{when ? String(when).slice(0, 16).replace("T", " ") : "—"}</td>
-                        <td>{trip.driver_name || "Unassigned"}</td>
+                        <td className="pin-col">{trip.driver_name || "Unassigned"}</td>
                         <td>{buildJourneyRoute(trip)}</td>
                         <td>{trip.current_location || trip.current_location_note || "Pending"}</td>
                         <td>{gpsLabel(plate)}</td>

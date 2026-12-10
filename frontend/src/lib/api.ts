@@ -1,5 +1,5 @@
 import { fleetCacheScope, storedFleetUser, clearFleetUser, rememberFleetUser } from "@/lib/scope";
-import { idbAll, idbPut, idbClear } from "@/lib/fleet-db";
+import { idbAll, idbPut, idbClear, idbDelete } from "@/lib/fleet-db";
 
 export const API_BASE = "/api";
 export const DASHBOARD_CACHE_KEY = "dashboard:live:journey-routes-full-odoo-v11-own-receivable-only";
@@ -38,6 +38,9 @@ interface CacheOptions {
   cacheKey?: string;
   storage?: "local" | "session";
   forceRefresh?: boolean;
+  revalidate?: boolean;
+  ignoreSaved?: boolean;
+  timeoutMs?: number;
 }
 
 interface SyncTarget {
@@ -51,12 +54,12 @@ const REGISTRY_KEY = "fleet-sync-registry";
 const CORE_SYNCS: SyncTarget[] = [
   { url: "/api/dashboard/full?mode=live", cacheKey: DASHBOARD_CACHE_KEY, ttlMs: 6 * 60 * 60 * 1000 },
   { url: "/api/dashboard/mayet/vehicles", cacheKey: "dashboard:mayet:vehicles", ttlMs: 60_000 },
-  { url: "/api/reports/payment-requests", cacheKey: "reports:payment-requests:odoo-db-v6-trip", ttlMs: 60_000 },
+  { url: "/api/reports/payment-requests", cacheKey: "reports:payment-requests:odoo-db-v7-approve", ttlMs: 60_000 },
   { url: "/api/reports/payment-requests", cacheKey: "reports:payment-requests:odoo-db-v5", ttlMs: 60_000 },
   { url: "/api/reports/current-location", cacheKey: "reports:current-location-supervised-v2", ttlMs: 60_000 },
   { url: "/api/reports/current-location-summary", cacheKey: "reports:current-location-summary-supervised-v5", ttlMs: 60_000 },
   { url: "/api/reports/current-location-summary", cacheKey: "reports:current-location-summary-supervised-v2", ttlMs: 60_000 },
-  { url: "/api/reports/daily-profit", cacheKey: "reports:daily-profit-v11:latest", ttlMs: 60_000 },
+  { url: "/api/reports/daily-profit", cacheKey: "reports:daily-profit-v27:latest", ttlMs: 60_000 },
   { url: "/api/reports/daily-profit", cacheKey: "reports:daily-profit:latest", ttlMs: 60_000 },
   { url: "/api/reports/income-statement", cacheKey: "reports:income-statement", ttlMs: 60_000 },
   { url: "/api/reports/finance-cards", cacheKey: "reports:finance-cards", ttlMs: 60_000 },
@@ -173,7 +176,7 @@ function syncTargets(): SyncTarget[] {
   const byKey = new Map<string, SyncTarget>();
   [...CORE_SYNCS, ...readSavedTargets()].forEach((target) => byKey.set(target.cacheKey, target));
   const supervisor = storedFleetUser()?.role === "supervisor";
-  return Array.from(byKey.values()).filter((target) => !supervisor || target.url.startsWith("/api/dashboard/") || target.url.startsWith("/api/supervisor/") || target.url.startsWith("/api/reports/current-location"));
+  return Array.from(byKey.values()).filter((target) => !supervisor || target.url.startsWith("/api/dashboard/") || target.url.startsWith("/api/supervisor/") || target.url.startsWith("/api/reports/current-location") || target.url.startsWith("/api/reports/daily-profit") || target.url.startsWith("/api/reports/yearly-profit") || target.url.startsWith("/api/reports/payment-requests"));
 }
 
 export function readCachedJson<T = unknown>(
@@ -270,14 +273,14 @@ async function refreshFleetCopies(): Promise<void> {
     groups.set(target.url, group);
   }
   const pending = Array.from(groups.entries());
-  const coreUrls = new Set(CORE_SYNCS.map((target) => target.url));
-  // Bound concurrency, deduplicate aliases, and never overlap minute refreshes.
+  // Bound concurrency, deduplicate aliases, and never overlap background refreshes.
+  // This pull reads the server saved copy. It must not ask the live database.
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (let entry = pending.shift(); entry; entry = pending.shift()) {
       const [url, targets] = entry;
       try {
-        const res = await fetch(coreUrls.has(url) ? url : liveUrl(url), {
-          credentials: "include", cache: "no-store", signal: AbortSignal.timeout(10_000),
+        const res = await fetch(savedCopyUrl(url), {
+          credentials: "include", cache: "no-store", signal: AbortSignal.timeout(url.includes("/dashboard/full") ? 30_000 : 10_000),
         });
         if (!res.ok || res.headers.get("X-Fleet-Cached") === "1") continue;
         const data = await res.json();
@@ -286,10 +289,84 @@ async function refreshFleetCopies(): Promise<void> {
           writeCachedJson(target.cacheKey, data, target.ttlMs);
           publishCache(target.cacheKey, data);
         }
+        const reportDate = data && typeof data === "object" && "report_date" in data
+          ? String((data as { report_date?: string }).report_date || "")
+          : "";
+        if (reportDate && url.includes("/reports/daily-profit")) {
+          const dated = `reports:daily-profit:${reportDate}`;
+          writeCachedJson(dated, data, 60_000);
+          publishCache(dated, data);
+        }
       } catch { /* Keep the saved copy on failure. */ }
     }
   }));
-  if (fleetCacheScope() === scope) await pullServerSyncTime();
+  if (fleetCacheScope() === scope) {
+    await pullServerSyncTime();
+    announceDeviceCopies();
+  }
+}
+
+const DEVICE_CHANNEL = "fleet-idb";
+let deviceChannel: BroadcastChannel | undefined;
+let absorbing = false;
+
+export function fleetSyncPlan(): { scope: string; targets: SyncTarget[] } | null {
+  const scope = fleetCacheScope();
+  if (!scope) return null;
+  return {
+    scope,
+    targets: syncTargets().map((target) => ({ url: savedCopyUrl(target.url), cacheKey: target.cacheKey, ttlMs: target.ttlMs })),
+  };
+}
+
+function announceDeviceCopies() {
+  if (typeof BroadcastChannel === "undefined") return;
+  try {
+    const channel = new BroadcastChannel(DEVICE_CHANNEL);
+    channel.postMessage({ type: "saved" });
+    channel.close();
+  } catch { /* This tab already wrote its own copy. */ }
+}
+
+export async function absorbLocalFleetDb(): Promise<void> {
+  if (absorbing) return;
+  absorbing = true;
+  try {
+    const scope = fleetCacheScope();
+    if (!scope) return;
+    const rows = await idbAll();
+    if (fleetCacheScope() !== scope) return;
+    rows.filter((row) => row.key.startsWith(scope)).forEach((row) => {
+      memoryCache.set(row.key, row.data);
+      publishCache(row.key.slice(scope.length), row.data);
+    });
+  } catch { /* Keep the copy already on screen. */ }
+  finally { absorbing = false; }
+}
+
+export function listenForDeviceCopies() {
+  if (typeof window === "undefined" || deviceChannel) return;
+  if (typeof BroadcastChannel !== "undefined") {
+    deviceChannel = new BroadcastChannel(DEVICE_CHANNEL);
+    deviceChannel.onmessage = () => { void absorbLocalFleetDb(); };
+  }
+  navigator.serviceWorker?.addEventListener("message", (event: MessageEvent) => {
+    if (event.data?.type === "fleet-idb-saved") void absorbLocalFleetDb();
+  });
+}
+
+export async function armDeviceIndexedDbSync(): Promise<void> {
+  const plan = fleetSyncPlan();
+  if (!plan || typeof navigator === "undefined" || !navigator.serviceWorker) return;
+  try { await idbPut("__fleet_sync_plan", plan); } catch { /* The worker can still use the posted plan. */ }
+  const registration = await navigator.serviceWorker.ready.catch(() => undefined);
+  const extra = registration as (ServiceWorkerRegistration & {
+    sync?: { register: (tag: string) => Promise<void> };
+    periodicSync?: { register: (tag: string, options: { minInterval: number }) => Promise<void> };
+  }) | undefined;
+  try { await extra?.periodicSync?.register("fleet-idb", { minInterval: 30_000 }); } catch { /* The open app still writes IndexedDB. */ }
+  try { await extra?.sync?.register("fleet-idb"); } catch { /* A closed app updates when it next wakes. */ }
+  navigator.serviceWorker.controller?.postMessage({ type: "fleet-idb-arm", plan });
 }
 
 export async function storeFleetCopies(): Promise<void> {
@@ -301,7 +378,55 @@ function publishCache(cacheKey: string, data: unknown) {
   window.dispatchEvent(new CustomEvent("fleet-cache-updated", { detail: { cacheKey, data } }));
 }
 
+const OLD_COPY_MARKERS = ["daily-profit-v11", "daily-profit-v12", "daily-profit:v16", "daily-profit:v17", "daily-profit:v18", "operation-report:v2", "operation-report:v3", "operation-report:v4", "supervisor:performance"];
+
+async function clearOldFleetCopies(): Promise<void> {
+  const stale = (key: string) => OLD_COPY_MARKERS.some((part) => key.includes(part));
+  Array.from(memoryCache.keys()).filter(stale).forEach((key) => memoryCache.delete(key));
+  for (const storage of [getCacheStorage("local"), getCacheStorage("session")]) {
+    if (!storage) continue;
+    for (let i = storage.length - 1; i >= 0; i--) {
+      const key = storage.key(i);
+      if (key && stale(key)) storage.removeItem(key);
+    }
+  }
+  try {
+    const rows = await idbAll();
+    const doomed = rows.filter((row) => stale(row.key)).map((row) => row.key);
+    if (!doomed.length) return;
+    await idbDelete(doomed);
+  } catch { /* A missing old copy is already clean. */ }
+}
+
 let syncing = false;
+let liveSyncing = false;
+let liveSyncStarted = 0;
+
+export async function startLiveSync(force = false) {
+  if (typeof window === "undefined" || liveSyncing) return;
+  if (!fleetCacheScope()) return;
+  if (!force && Date.now() - liveSyncStarted < 30_000) return;
+  liveSyncing = true;
+  liveSyncStarted = Date.now();
+  try {
+    const res = await fetch(`${API_BASE}/fleet/sync`, {
+      method: "POST",
+      credentials: "include",
+      cache: "no-store",
+      signal: AbortSignal.timeout(150_000),
+    });
+    if (!res.ok) return;
+    const status = await res.json() as { live?: boolean; synced_at?: string; stored_count?: number };
+    if (status.live && status.synced_at) {
+      markLastSync(status.synced_at);
+      window.dispatchEvent(new CustomEvent("fleet-live-synced"));
+    }
+  } catch {
+    // The fleet computer is off. Keep the last confirmed sync time.
+  } finally {
+    liveSyncing = false;
+  }
+}
 
 export function fleetViewPath(view: string): string {
   if (view === "overview") return "/";
@@ -320,9 +445,12 @@ export async function syncFleetNow(options: { background?: boolean } = {}) {
   if (typeof window === "undefined" || window.location.pathname === "/login" || !fleetCacheScope() || syncing) return;
   syncing = true;
   let note = "Showing the saved copy.";
-  window.dispatchEvent(new CustomEvent("fleet-sync-state", { detail: { syncing: true, note: "" } }));
+  if (!options.background) {
+    window.dispatchEvent(new CustomEvent("fleet-sync-state", { detail: { syncing: true, note: "" } }));
+  }
   try {
     await loadLocalFleetDb();
+    if (!options.background) await clearOldFleetCopies();
     if (!navigator.onLine) return;
     if (!options.background) {
       const res = await fetch(`${API_BASE}/fleet/sync`, {
@@ -332,17 +460,21 @@ export async function syncFleetNow(options: { background?: boolean } = {}) {
       if (!res.ok) throw new Error(`Sync failed (${res.status})`);
       const status = await res.json() as { live?: boolean; failed_count?: number };
       note = status.live
-        ? (status.failed_count ? "Some data refreshed; unavailable data kept from the saved copy." : "Updated from Odoo.")
-        : "Showing the saved copy. The live database did not answer.";
+        ? (status.failed_count ? "Some data refreshed from the live database. Unavailable data kept the last copy." : "Updated from the live database.")
+        : "The live database did not answer.";
+      window.dispatchEvent(new CustomEvent("fleet-live-synced"));
     } else {
       note = "";
     }
+    if (options.background) await armDeviceIndexedDbSync();
     await refreshLocalFleetDb();
   } catch {
     note = "Showing the saved copy. Sync could not finish.";
   } finally {
     syncing = false;
-    window.dispatchEvent(new CustomEvent("fleet-sync-state", { detail: { syncing: false, note } }));
+    if (!options.background) {
+      window.dispatchEvent(new CustomEvent("fleet-sync-state", { detail: { syncing: false, note } }));
+    }
   }
 }
 
@@ -351,6 +483,14 @@ function liveUrl(url: string): string {
   const params = new URLSearchParams(query);
   params.set("refresh", "true");
   return `${path}?${params}`;
+}
+
+function savedCopyUrl(url: string): string {
+  const [path, query = ""] = url.split("?");
+  const params = new URLSearchParams(query);
+  params.delete("refresh");
+  const next = params.toString();
+  return next ? `${path}?${next}` : path;
 }
 
 export async function fetchCachedJson<T = unknown>(
@@ -368,13 +508,18 @@ export async function fetchCachedJson<T = unknown>(
 
   const scope = fleetCacheScope();
   const staleData = canUseCache ? readCachedJson<T>(cacheKey, options.storage ?? "local") : undefined;
-  if (canUseCache && staleData !== undefined && !options.forceRefresh) return staleData;
+  if (canUseCache && staleData !== undefined && !options.forceRefresh && !options.ignoreSaved) {
+    if (options.revalidate) {
+      void fetchCachedJson<T>(url, init, { ...options, revalidate: false, forceRefresh: true }).catch(() => undefined);
+    }
+    return staleData;
+  }
 
   try {
     const res = await fetch(options.forceRefresh ? liveUrl(url) : url, {
       credentials: "include",
       cache: "no-store",
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),
       ...init,
       headers: {
         ...(init?.headers || {}),
@@ -390,6 +535,7 @@ export async function fetchCachedJson<T = unknown>(
     if (fromSavedCopy) throw new Error("Legacy shared cache ignored; use this account’s saved copy.");
     const data = await res.json() as T;
     if (fleetCacheScope() !== scope) throw Object.assign(new Error("Account changed"), { accessDenied: true });
+    if (!fromSavedCopy) markLastSync();
     if (canUseCache && !fromSavedCopy) {
       writeCachedJson(cacheKey, data, ttlMs);
       publishCache(cacheKey, data);
@@ -400,7 +546,7 @@ export async function fetchCachedJson<T = unknown>(
   } catch (error) {
     if (error && typeof error === "object" && "accessDenied" in error) throw error;
     if (fleetCacheScope() !== scope) throw error;
-    if (staleData !== undefined) return staleData;
+    if (staleData !== undefined && !options.ignoreSaved) return staleData;
     throw error;
   }
 }

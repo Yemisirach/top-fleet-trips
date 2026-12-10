@@ -11,6 +11,7 @@ import { API_BASE, DASHBOARD_CACHE_KEY, fetchCachedJson, readCachedJson } from "
 import { driverPhone, scopeDashboard } from "@/lib/scope";
 import { stateLabel } from "@/lib/formatters";
 import type { DashboardSnapshot } from "@/types/dashboard";
+import MergedLocationCopy from "@/components/reports/MergedLocationCopy";
 
 export default function CurrentLocationPage() {
   const { theme, toggle } = useTheme();
@@ -61,7 +62,9 @@ export default function CurrentLocationPage() {
           <button className="btn" onClick={toggle}>{theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}</button>
           <WindowLogout />
         </div>
-        <div className="fleet-page" style={{ overflowX: "auto" }}>
+        <div className="fleet-page" style={{ display: "grid", gap: 16 }}>
+          <MergedLocationCopy rows={rows} assignedOnly={user?.role === "supervisor"} />
+          <div style={{ overflowX: "auto" }}>
           <table className="fleet-table">
             <thead>
               <tr>
@@ -94,6 +97,7 @@ export default function CurrentLocationPage() {
               {rows.length === 0 && <tr><td colSpan={7} className="empty">No current locations in the saved copy.</td></tr>}
             </tbody>
           </table>
+          </div>
         </div>
       </div>
     </div>

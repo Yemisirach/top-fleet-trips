@@ -16,8 +16,11 @@ import LocationCompare from "@/components/reports/LocationCompare";
 import LocationDaysDetail from "@/components/reports/LocationDaysDetail";
 import WeeklyReport from "@/components/reports/WeeklyReport";
 import YearlyReport from "@/components/reports/YearlyReport";
+import ManagementDailyReport, { downloadManagementExcel, printManagementReport } from "@/components/reports/ManagementDailyReport";
+import { addisTodayKey } from "@/components/dashboard/AnalyticsStrip";
 import { fetchCachedJson, fetchJson, readCachedJson, sessionIsActive, API_BASE } from "@/lib/api";
 import LastSyncLabel, { SyncButton } from "@/components/layout/LastSync";
+import HeaderActions from "@/components/layout/HeaderActions";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { cleanTripReference, money, normalizeState, paymentRequestItemLines, repeatedGroupSpan, stateLabel } from "@/lib/formatters";
 import type {
@@ -146,7 +149,7 @@ export default function ReportsPage() {
   const [financePeriod, setFinancePeriod] = useState("daily");
   const [financeGroupBy, setFinanceGroupBy] = useState("all");
   const [dailyProfit, setDailyProfit] = useState<DailyProfit | null>(null);
-  const [dailyDate, setDailyDate] = useState("");
+  const [dailyDate, setDailyDate] = useState(addisTodayKey);
   const fleetUser = useFleetUser();
   const isMgr = isManager(fleetUser);
   const [customSaveStatus, setCustomSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
@@ -332,15 +335,15 @@ export default function ReportsPage() {
       });
   }, [filterText, paymentFilterDate, paymentFilterState, paymentRequests]);
 
-  const approvedPaymentRequest = (pr: PaymentRequest) => {
+  const confirmedPaymentRequest = (pr: PaymentRequest) => {
     const state = String(pr.state || "").toLowerCase();
     if (state === "cancelled" || state === "canceled") return false;
-    return Boolean(pr.approved_on) || ["approved", "paid", "posted", "done"].includes(state);
+    return !pr.approved_on && !["approved", "paid", "posted", "done"].includes(state);
   };
 
   const paymentRequestStats = useMemo(() => {
     const rows = paymentSubtab === "daily-supervisor"
-      ? filteredPaymentRequests.filter(approvedPaymentRequest)
+      ? filteredPaymentRequests.filter(confirmedPaymentRequest)
       : filteredPaymentRequests;
     const total = rows.reduce((sum, pr) => sum + Number(pr.total_amount || 0), 0);
     return {
@@ -352,7 +355,7 @@ export default function ReportsPage() {
 
   const dailySupervisorRows = useMemo<DailySupervisorRow[]>(() => {
     return filteredPaymentRequests
-      .filter(approvedPaymentRequest)
+      .filter(confirmedPaymentRequest)
       .flatMap((pr) => requestLines(pr).map((line) => ({
         date: (pr.date || pr.approved_on || new Date().toISOString()).slice(0, 10),
         supervisor: pr.supervisor_name || pr.requester_name || "Unassigned",
@@ -377,6 +380,11 @@ export default function ReportsPage() {
       );
   }, [filteredPaymentRequests, paymentRouteName]);
 
+  const driverRequestedTotals = useMemo(() => {
+    const totals = new Map<string, number>();
+    dailySupervisorRows.forEach((row) => totals.set(row.supervisor, (totals.get(row.supervisor) || 0) + Number(row.lineTotal || 0)));
+    return totals;
+  }, [dailySupervisorRows]);
   const dailySupervisorTotal = dailySupervisorRows.reduce((sum, row) => sum + Number(row.lineTotal || 0), 0);
 
   const pscnRows = useMemo<PscnRow[]>(() => {
@@ -439,7 +447,7 @@ export default function ReportsPage() {
     dateCell.font = { name: "Times New Roman", size: 11, italic: true };
     dateCell.alignment = { horizontal: "center", vertical: "middle" };
 
-    const headers = ["No", "Supervisor", "Plate number", "Route", "Item / Asked For", "Qty", "Asked Price", "Line Total", "REMARK"];
+    const headers = ["No", "Supervisor", "Plate number", "Route", "Item / Asked For", "Qty", "Asked Price", "Line Total", "Requested total", "REMARK"];
     const headerRow = sheet.addRow(headers);
     headerRow.eachCell((cell) => {
       cell.font = { name: "Times New Roman", size: 11, italic: false, bold: false };
@@ -449,25 +457,29 @@ export default function ReportsPage() {
     headerRow.height = 30;
 
     dailySupervisorRows.forEach((row, index) => {
+      const supervisorKey = row.supervisor || "Unassigned";
+      const firstOfDriver = index === 0 || (dailySupervisorRows[index - 1].supervisor || "Unassigned") !== supervisorKey;
+      const driverNo = dailySupervisorRows.slice(0, index + 1).filter((item, itemIndex) => itemIndex === 0 || (dailySupervisorRows[itemIndex - 1].supervisor || "Unassigned") !== (item.supervisor || "Unassigned")).length;
       const dataRow = sheet.addRow([
-        index + 1,
-        row.supervisor,
+        firstOfDriver ? driverNo : "",
+        firstOfDriver ? row.supervisor : "",
         row.vehicle,
         row.route,
         paymentRequestItemLines(row.item, row.description).join("\n"),
         row.quantity,
         row.amount,
         row.lineTotal,
+        firstOfDriver ? (driverRequestedTotals.get(row.supervisor) || 0) : "",
         "",
       ]);
       dataRow.eachCell((cell, colNumber) => {
         cell.font = { name: "Times New Roman", size: 11 };
         cell.border = { top: {style:"thin"}, left: {style:"thin"}, bottom: {style:"thin"}, right: {style:"thin"} };
-        if ([7, 8].includes(colNumber)) {
+        if ([7, 8, 9].includes(colNumber)) {
           cell.alignment = { horizontal: "right", vertical: "middle" };
           cell.numFmt = "#,##0.00";
         } else if ([1, 2, 3, 4, 6].includes(colNumber)) {
-          cell.alignment = { horizontal: "center", vertical: "middle", wrapText: true };
+          cell.alignment = { horizontal: "center", vertical: "middle", wrapText: colNumber !== 6 };
         } else {
           cell.alignment = { horizontal: "left", vertical: "middle", wrapText: true };
         }
@@ -482,16 +494,39 @@ export default function ReportsPage() {
         while (end < dailySupervisorRows.length && keyOf(dailySupervisorRows[end]) === key) end += 1;
         if (end > start + 1) {
           sheet.mergeCells(4 + start, column, 3 + end, column);
-          sheet.getCell(4 + start, column).alignment = { horizontal: "center", vertical: "middle", wrapText: true };
+          sheet.getCell(4 + start, column).alignment = { horizontal: "center", vertical: "bottom", wrapText: true };
         }
         start = end;
       }
     };
+    mergeRepeated(1, (row) => row.supervisor || "Unassigned");
     mergeRepeated(2, (row) => row.supervisor || "Unassigned");
     mergeRepeated(3, (row) => `${row.supervisor}|${row.vehicle}`);
     mergeRepeated(4, (row) => `${row.supervisor}|${row.vehicle}|${row.route}`);
+    mergeRepeated(9, (row) => row.supervisor || "Unassigned");
+    let moneyStart = 0;
+    while (moneyStart < dailySupervisorRows.length) {
+      const key = dailySupervisorRows[moneyStart].supervisor || "Unassigned";
+      let moneyEnd = moneyStart + 1;
+      while (moneyEnd < dailySupervisorRows.length && (dailySupervisorRows[moneyEnd].supervisor || "Unassigned") === key) moneyEnd += 1;
+      const moneyCell = sheet.getCell(4 + moneyStart, 9);
+      moneyCell.alignment = { horizontal: "right", vertical: "bottom" };
+      moneyCell.numFmt = "#,##0.00";
+      moneyStart = moneyEnd;
+    }
+    let groupStart = 0;
+    while (groupStart < dailySupervisorRows.length) {
+      const key = dailySupervisorRows[groupStart].supervisor || "Unassigned";
+      let groupEnd = groupStart + 1;
+      while (groupEnd < dailySupervisorRows.length && (dailySupervisorRows[groupEnd].supervisor || "Unassigned") === key) groupEnd += 1;
+      const last = sheet.getRow(4 + groupEnd - 1);
+      last.eachCell((cell) => {
+        cell.border = { ...cell.border, bottom: { style: "medium", color: { argb: "FF061D71" } } };
+      });
+      groupStart = groupEnd;
+    }
 
-    const totalRow = sheet.addRow(["", "", "", "", "", "", "", "Total", dailySupervisorTotal]);
+    const totalRow = sheet.addRow(["", "", "", "", "", "", "", "Total", dailySupervisorTotal, ""]);
     sheet.mergeCells(`A${totalRow.number}:G${totalRow.number}`);
     const totalLabelCell = sheet.getCell(`H${totalRow.number}`);
     const totalValueCell = sheet.getCell(`I${totalRow.number}`);
@@ -509,9 +544,10 @@ export default function ReportsPage() {
       { width: 16 },
       { width: 24 },
       { width: 38 },
-      { width: 8 },
+      { width: 12 },
       { width: 14 },
       { width: 16 },
+      { width: 18 },
       { width: 28 },
     ];
 
@@ -520,7 +556,7 @@ export default function ReportsPage() {
       new Blob([buffer]),
       `Daily_Supervisor_Payment_Requests_${paymentFilterDate || new Date().toISOString().slice(0, 10)}.xlsx`
     );
-  }, [dailySupervisorRows, dailySupervisorTotal, paymentFilterDate]);
+  }, [dailySupervisorRows, dailySupervisorTotal, driverRequestedTotals, paymentFilterDate]);
 
   const updateDailyProfitCell = useCallback((rowKey: string, field: "actual" | "remark", value: string) => {
     setDailyProfit((prev) => {
@@ -529,10 +565,7 @@ export default function ReportsPage() {
         const rk = row.row_key || `${row.plate_number}:${row.trip_id || row.no}`;
         if (rk === rowKey) {
           if (field === "actual") {
-            const entered = Number(value.replace(/,/g, "").trim());
-            const revenue = value.trim() && Number.isFinite(entered) ? entered : Number(row.rent_amount || 0);
-            const profit = revenue - Number(row.daily_total_cost || 0);
-            return { ...row, actual: value, actual_daily_total_revenue: revenue, actual_net_profit: profit, daily_net_profit: profit };
+            return { ...row, actual: value };
           }
           return { ...row, [field]: value };
         }
@@ -550,9 +583,9 @@ export default function ReportsPage() {
         totals: {
           ...prev.totals,
           actual_total: actualTotal,
-          revenue_total: nextRows.reduce((sum, row) => sum + Number(row.actual_daily_total_revenue || 0), 0),
-          net_profit_total: nextRows.reduce((sum, row) => sum + Number(row.actual_net_profit || 0), 0),
-          daily_net_profit_total: nextRows.reduce((sum, row) => sum + Number(row.daily_net_profit || 0), 0),
+          revenue_total: nextRows.reduce((sum, row) => sum + Number(row.rent_amount || 0), 0),
+          net_profit_total: nextRows.reduce((sum, row) => sum + Number(row.rent_amount || 0), 0),
+          daily_net_profit_total: nextRows.reduce((sum, row) => sum + Number(row.rent_amount || 0), 0),
         },
       };
     });
@@ -612,104 +645,21 @@ export default function ReportsPage() {
     }
   }, [isMgr, dailyProfit, dailyDate]);
 
+  const displayedDailyRows = useCallback(() => {
+    if (!dailyProfit) return [];
+    const query = filterText.trim().toLowerCase();
+    return dailyProfit.rows.filter((row) => !query || Object.values(row).join(" ").toLowerCase().includes(query));
+  }, [dailyProfit, filterText]);
+
   const exportDailyProfit = useCallback(async () => {
     if (!dailyProfit) return;
-    
-    const workbook = new ExcelJS.Workbook();
-    const sheet = workbook.addWorksheet('Daily Profit');
+    await downloadManagementExcel(displayedDailyRows(), dailyProfit.report_date || dailyDate || "latest");
+  }, [dailyProfit, dailyDate, displayedDailyRows]);
 
-    // Add Title
-    sheet.mergeCells('A1:H1');
-    const titleCell = sheet.getCell('A1');
-    titleCell.value = 'Daily Cost and Profit Report';
-    titleCell.font = { name: 'Times New Roman', size: 14, italic: true, bold: true };
-    titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
-
-    // Add Date
-    sheet.mergeCells('A2:C2');
-    const dateCell = sheet.getCell('A2');
-    dateCell.value = `Date -${dailyProfit.report_date || "Latest"} E.C`;
-    dateCell.font = { name: 'Times New Roman', size: 11, italic: true };
-    dateCell.alignment = { horizontal: 'center', vertical: 'middle' };
-
-    // Header Row
-    const headers = ["No", "Driver name", "Plate number", "Route", "Total Daily Revenue", "Cost", "Actual Daily Revenue", "Remark"];
-    const headerRow = sheet.addRow(headers);
-    headerRow.eachCell((cell) => {
-      cell.font = { name: 'Times New Roman', size: 11, italic: true, bold: true };
-      cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
-      cell.border = { top: {style:'thin'}, left: {style:'thin'}, bottom: {style:'thin'}, right: {style:'thin'} };
-    });
-    headerRow.height = 30;
-
-    // Data Rows
-    dailyProfit.rows.forEach((r: DailyProfitRow) => {
-      const actualVal = r.actual !== undefined && r.actual !== null && String(r.actual).trim() !== ""
-        ? (isNaN(Number(r.actual)) ? r.actual : Number(r.actual))
-        : '';
-      const remarkVal = r.remark !== undefined && r.remark !== null && String(r.remark).trim() !== ""
-        ? r.remark
-        : (r.revenue_description || '');
-      const row = sheet.addRow([
-        r.no,
-        r.driver_name,
-        r.plate_number,
-        r.remarks || '',
-        r.actual_daily_total_revenue || '',
-        r.daily_total_cost || '',
-        actualVal,
-        remarkVal,
-      ]);
-      row.eachCell((cell, colNumber) => {
-        cell.font = { name: 'Times New Roman', size: 11 };
-        cell.border = { top: {style:'thin'}, left: {style:'thin'}, bottom: {style:'thin'}, right: {style:'thin'} };
-        
-        if (colNumber >= 5 && colNumber <= 7) {
-          cell.alignment = { horizontal: 'right', vertical: 'middle' };
-          if (typeof cell.value === 'number') {
-            cell.numFmt = '#,##0.00';
-          }
-        } else if (colNumber === 1 || colNumber === 3) {
-          cell.alignment = { horizontal: 'center', vertical: 'middle' };
-        } else {
-          cell.alignment = { horizontal: 'left', vertical: 'middle' };
-        }
-      });
-    });
-
-    // Totals Row
-    const totalProfit = dailyProfit.totals.net_profit_total;
-    const pendingCost = dailyProfit.totals.pending_cost_total || 0;
-    const totalsRow = sheet.addRow(['', '', '', '', '', '', '', '']);
-    sheet.mergeCells(`A${totalsRow.number}:H${totalsRow.number}`);
-
-    const actualProfitCell = sheet.getCell(`A${totalsRow.number}`);
-    const formattedProfit = totalProfit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    actualProfitCell.value = `Profit  ${formattedProfit}`;
-    const totalProfitCell = actualProfitCell;
-
-    [actualProfitCell, totalProfitCell].forEach(cell => {
-      cell.font = { name: 'Times New Roman', size: 12, italic: true, bold: true };
-      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF92D050' } }; // Light green
-      cell.border = { top: {style:'thin'}, left: {style:'thin'}, bottom: {style:'thin'}, right: {style:'thin'} };
-      cell.alignment = { horizontal: 'center', vertical: 'middle' };
-    });
-
-    // Set Column Widths
-    sheet.columns = [
-      { width: 5 },  // No
-      { width: 20 }, // Driver
-      { width: 15 }, // Plate
-      { width: 18 }, // Route
-      { width: 22 }, // Total Daily Revenue
-      { width: 15 }, // Cost
-      { width: 22 }, // Actual Daily Revenue
-      { width: 30 }, // Remark
-    ];
-
-    const buffer = await workbook.xlsx.writeBuffer();
-    saveAs(new Blob([buffer]), `Daily_Cost_and_Profit_Report_${dailyProfit.report_date || "latest"}.xlsx`);
-  }, [dailyProfit]);
+  const printDailyProfit = useCallback(() => {
+    if (!dailyProfit) return;
+    printManagementReport(displayedDailyRows(), dailyProfit.report_date || dailyDate || "latest");
+  }, [dailyProfit, dailyDate, displayedDailyRows]);
 
   const load = useCallback(async (t: Tab = tab, force = false, silent = false) => {
     if (t === "weekly-report" || t === "yearly-report") return;
@@ -724,32 +674,10 @@ export default function ReportsPage() {
 
     if (!force && hasData && t !== "whatsapp-reports") return;
 
-    let showedCachedData = false;
-    const showCached = <T,>(cacheKey: string, setter: (data: T) => void) => {
-      if (force) return;
-      const cached = readCachedJson<T>(cacheKey);
-      if (cached === undefined) return;
-      setter(cached);
-      showedCachedData = true;
-    };
-
-    if (t === "location-summary") {
-      showCached<LocationSummary>("reports:current-location-summary-supervised-v5", setLocationSummary);
-    } else if (t === "payment-requests") {
-      showCached<PaymentRequest[]>(PAYMENT_REQUESTS_CACHE_KEY, setPaymentRequests);
-    } else if (t === "finance-summary") {
-      showCached<FinanceSummary>(`reports:finance-summary-v7:${financePeriod}:${financeGroupBy}`, setFinanceSummary);
-    } else if (t === "daily-profit") {
-      showCached<DailyProfit>(`reports:daily-profit-v11:${dailyDate || "latest"}`, setDailyProfit);
-    } else if (t === "whatsapp-reports") {
-      showCached<PaymentRequest[]>(PAYMENT_REQUESTS_CACHE_KEY, setPaymentRequests);
-      showCached<WhatsappSummary>(
-        `reports:whatsapp-summary:v4:${whatsappFormat}:${selectedPrIds.join("-") || "none"}`,
-        setWhatsappSummary
-      );
-    }
-
-    if (!silent) setLoading(!showedCachedData);
+    // fetchCachedJson already implements cache-first: returns stale data immediately
+    // when available, and only fetches live when forceRefresh=true or no cache exists.
+    // Removed showCached() to prevent double-set (cached then live) causing blink.
+    if (!silent) setLoading(true);
     try {
       if (t === "location-summary") {
         const data = await fetchCachedJson<LocationSummary>(`${API_BASE}/reports/current-location-summary`, undefined, { ttlMs: 1_000, cacheKey: "reports:current-location-summary-supervised-v5", forceRefresh: force });
@@ -765,10 +693,9 @@ export default function ReportsPage() {
         );
         setFinanceSummary(data);
       } else if (t === "daily-profit") {
-        const url = dailyDate
-          ? `${API_BASE}/reports/daily-profit?report_date=${dailyDate}`
-          : `${API_BASE}/reports/daily-profit`;
-        const data = await fetchCachedJson<DailyProfit>(url, undefined, { ttlMs: 60_000, cacheKey: `reports:daily-profit-v11:${dailyDate || "latest"}`, forceRefresh: force });
+        const day = dailyDate || addisTodayKey();
+        const data = await fetchCachedJson<DailyProfit>(`${API_BASE}/reports/daily-profit?report_date=${day}`, undefined, { ttlMs: 0, cacheKey: `reports:daily-profit-v27:${day}`, forceRefresh: true, ignoreSaved: true, timeoutMs: 25_000 });
+        if (String(data.report_date || "").slice(0, 10) !== day) return;
         setDailyProfit(data);
       } else if (t === "whatsapp-reports") {
         let prs = paymentRequests;
@@ -796,12 +723,15 @@ export default function ReportsPage() {
         setWhatsappSummary(data);
         // Also preload daily profit for the spreadsheet button
         if (!dailyProfit) {
-            const dp = await fetchCachedJson<DailyProfit>(`${API_BASE}/reports/daily-profit`, undefined, { ttlMs: 60_000, cacheKey: "reports:daily-profit-v11:latest" });
-            setDailyProfit(dp);
+            const day = dailyDate || addisTodayKey();
+            const dp = await fetchCachedJson<DailyProfit>(`${API_BASE}/reports/daily-profit?report_date=${day}&refresh=true`, undefined, { ttlMs: 60_000, cacheKey: `reports:daily-profit-v27:${day}`, revalidate: true });
+            if (String(dp.report_date || "").slice(0, 10) === day) setDailyProfit(dp);
         }
       }
     } catch (e) {
       console.error(e);
+      // On error, fetchCachedJson already returns stale data if available.
+      // If no stale data, the previous state remains (no blink to empty).
     } finally {
       if (!silent) setLoading(false);
     }
@@ -840,13 +770,24 @@ export default function ReportsPage() {
       const detail = (event as CustomEvent<{ cacheKey?: string; data?: unknown }>).detail;
       if (!detail?.cacheKey || detail.data === undefined) return;
       const key = detail.cacheKey;
-      if (key === "reports:current-location-summary-supervised-v5") setLocationSummary(detail.data as LocationSummary);
-      else if (key === PAYMENT_REQUESTS_CACHE_KEY) setPaymentRequests(detail.data as PaymentRequest[]);
-      else if (key === `reports:finance-summary-v7:${financePeriod}:${financeGroupBy}`) setFinanceSummary(detail.data as FinanceSummary);
-      else if (key === `reports:daily-profit-v11:${dailyDate || "latest"}`) setDailyProfit(detail.data as DailyProfit);
-      else if (key === "dashboard:mayet:vehicles") {
+      // Only update from cache event if the new data is non-empty and we don't have better data already.
+      // Prevents blink when background sync overwrites live data with stale cache.
+      const isBetter = (current: unknown, incoming: unknown) => {
+        if (!current) return true; // No current data, take incoming
+        if (!incoming) return false; // Incoming is empty, keep current
+        const currArr = Array.isArray(current) ? current : (current as any).locations || (current as any).periods || [];
+        const incArr = Array.isArray(incoming) ? incoming : (incoming as any).locations || (incoming as any).periods || [];
+        return incArr.length > currArr.length; // Prefer more items
+      };
+      if (key === "reports:current-location-summary-supervised-v5") {
+        setLocationSummary(prev => isBetter(prev, detail.data) ? detail.data as LocationSummary : prev);
+      } else if (key === PAYMENT_REQUESTS_CACHE_KEY) {
+        setPaymentRequests(prev => isBetter(prev, detail.data) ? detail.data as PaymentRequest[] : prev);
+      } else if (key === `reports:finance-summary-v7:${financePeriod}:${financeGroupBy}`) {
+        setFinanceSummary(prev => isBetter(prev, detail.data) ? detail.data as FinanceSummary : prev);
+      } else if (key === "dashboard:mayet:vehicles") {
         const catalog = detail.data as { vehicles?: MayetVehicle[] };
-        setGpsVehicles(Array.isArray(catalog.vehicles) ? catalog.vehicles : []);
+        setGpsVehicles(prev => isBetter(prev, catalog.vehicles) ? (Array.isArray(catalog.vehicles) ? catalog.vehicles : []) : prev);
       }
     };
     window.addEventListener("fleet-cache-updated", onUpdate);
@@ -864,12 +805,24 @@ export default function ReportsPage() {
 
   useEffect(() => {
     if (tab !== "daily-profit") return;
-    setDailyProfit(null);
     const timeout = window.setTimeout(() => {
-      load("daily-profit", true);
+      load("daily-profit", true, true);
     }, 0);
-    return () => window.clearTimeout(timeout);
-  }, [dailyDate, tab]);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") load("daily-profit", true, true);
+    }, 10_000);
+    const refreshNow = () => { if (document.visibilityState === "visible") load("daily-profit", true, true); };
+    window.addEventListener("fleet-live-synced", refreshNow);
+    window.addEventListener("focus", refreshNow);
+    document.addEventListener("visibilitychange", refreshNow);
+    return () => {
+      window.clearTimeout(timeout);
+      window.clearInterval(timer);
+      window.removeEventListener("fleet-live-synced", refreshNow);
+      window.removeEventListener("focus", refreshNow);
+      document.removeEventListener("visibilitychange", refreshNow);
+    };
+  }, [dailyDate, tab, load]);
 
   useEffect(() => {
     const preloadTabs: Tab[] = [
@@ -902,6 +855,7 @@ export default function ReportsPage() {
     if (tab !== "location-summary" || locationView === "summary") return;
     let cancelled = false;
     const pullGps = () => {
+      // fetchCachedJson already returns cached data on failure; no need for manual readCachedJson fallback
       fetchCachedJson<{ vehicles?: MayetVehicle[]; message?: string }>(
         `${API_BASE}/dashboard/mayet/vehicles`,
         undefined,
@@ -913,12 +867,6 @@ export default function ReportsPage() {
           setGpsError(catalog.vehicles?.length ? "" : (catalog.message || ""));
         })
         .catch((error: unknown) => {
-          const saved = readCachedJson<{ vehicles?: MayetVehicle[] }>("dashboard:mayet:vehicles");
-          if (!cancelled && saved?.vehicles?.length) {
-            setGpsVehicles(saved.vehicles);
-            setGpsError("");
-            return;
-          }
           if (!cancelled) setGpsError(error instanceof Error ? error.message : "Could not load GPS locations");
         });
     };
@@ -935,8 +883,7 @@ export default function ReportsPage() {
     let cancelled = false;
     let timer = 0;
     const loadPlaces = () => {
-      const savedPlaces = readCachedJson<{ places?: GpsPlace[]; pending?: number }>("dashboard:gps-places");
-      if (savedPlaces) setGpsPlaces(Array.isArray(savedPlaces.places) ? savedPlaces.places : []);
+      // fetchCachedJson already returns cached data immediately; no need for separate readCachedJson call
       fetchCachedJson<{ places?: GpsPlace[]; pending?: number }>(`${API_BASE}/dashboard/gps-places`, undefined, { ttlMs: 60_000, cacheKey: "dashboard:gps-places" })
         .then((data) => {
           if (cancelled) return;
@@ -1203,30 +1150,27 @@ export default function ReportsPage() {
         mobileOpen={mobileSidebarOpen} 
         onCloseMobile={() => setMobileSidebarOpen(false)}
       />
-      <div className="app-main" style={{ display: "flex", flexDirection: "column", height: "100vh", overflowY: "hidden" }}>
+      <div className="app-main" style={{ display: "flex", flexDirection: "column", minHeight: "100vh" }}>
         
         {/* Topbar */}
-        <header className="fleet-topbar" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-            <button className="btn md-hidden" onClick={() => setMobileSidebarOpen(true)} aria-label="Open menu">
-              <Menu size={18} />
-            </button>
-            <img src="/top-logo-full.jpg" alt="TOP Fleet" style={{ width: 40, height: 40, borderRadius: 8, display: "none" }} />
-            <div>
-              <div style={{ fontWeight: 900, fontSize: 20 }}>Reports</div>
-              <div style={{ color: "var(--muted)", fontSize: 13 }}>Fleet financial and location reports</div>
-            </div>
-          </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          <BackButton />
-          <SyncButton />
-          <button className="btn" onClick={() => load(tab, true)}><RefreshCw size={16} /> Refresh</button>
-          <button className="btn" id="theme-toggle" onClick={toggle}>
-            {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
-            {theme === "dark" ? "Light" : "Dark"}
+        <header className="fleet-topbar page-head">
+          <button className="btn md-hidden" onClick={() => setMobileSidebarOpen(true)} aria-label="Open menu">
+            <Menu size={18} />
           </button>
-        </div>
-      </header>
+          <div className="page-head-title">
+            <div style={{ fontWeight: 900, fontSize: 20 }}>Reports</div>
+            <div style={{ color: "var(--muted)", fontSize: 13 }}>Fleet financial and location reports</div>
+          </div>
+          <HeaderActions>
+            <BackButton />
+            <SyncButton />
+            <button className="btn" onClick={() => load(tab, true)}><RefreshCw size={16} /> Refresh</button>
+            <button className="btn" id="theme-toggle" onClick={toggle}>
+              {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
+              {theme === "dark" ? "Light" : "Dark"}
+            </button>
+          </HeaderActions>
+        </header>
 
       {/* Tabs */}
       <div className="report-tabs">
@@ -1274,13 +1218,21 @@ export default function ReportsPage() {
                 value={dailyDate}
                 onChange={(e) => setDailyDate(e.target.value)}
               />
-              <button 
-                className="fleet-btn fleet-btn-primary" 
+              <button
+                className="fleet-btn fleet-btn-primary"
                 onClick={exportDailyProfit}
                 disabled={!dailyProfit}
                 style={{ padding: "0 16px", minHeight: 36 }}
               >
-                Export CSV
+                Excel
+              </button>
+              <button
+                className="fleet-btn fleet-btn-secondary"
+                onClick={printDailyProfit}
+                disabled={!dailyProfit}
+                style={{ padding: "0 16px", minHeight: 36 }}
+              >
+                PDF
               </button>
             </div>
           )}
@@ -1671,29 +1623,33 @@ export default function ReportsPage() {
                 <table className="fleet-table daily-supervisor-preview-table daily-report-preview-table" style={{ fontStyle: 'normal' }}>
                   <thead>
                     <tr>
-                      {["No", "Supervisor", "Plate number", "Route", "Item / Asked For", "Qty", "Asked Price", "Line Total", "REMARK"].map((h) => (
+                      {["No", "Supervisor", "Plate number", "Route", "Item / Asked For", "Qty", "Asked Price", "Line Total", "Requested total", "REMARK"].map((h) => (
                         <th key={h}>{h}</th>
                       ))}
                     </tr>
                   </thead>
                   <tbody>
                     {dailySupervisorRows.length === 0 ? (
-                      <tr><td colSpan={9} className="empty">No preview rows for this filter.</td></tr>
+                      <tr><td colSpan={10} className="empty">No preview rows for this filter.</td></tr>
                     ) : (
                       dailySupervisorRows.map((row, index, rows) => {
-                        const supervisorSpan = repeatedGroupSpan(rows, index, (item) => item.supervisor || "Unassigned");
+                        const supervisorKey = (item: DailySupervisorRow) => item.supervisor || "Unassigned";
+                        const supervisorSpan = repeatedGroupSpan(rows, index, supervisorKey);
                         const plateSpan = repeatedGroupSpan(rows, index, (item) => `${item.supervisor}|${item.vehicle}`);
                         const routeSpan = repeatedGroupSpan(rows, index, (item) => `${item.supervisor}|${item.vehicle}|${item.route}`);
+                        const driverNo = rows.slice(0, index + 1).filter((item, itemIndex) => repeatedGroupSpan(rows, itemIndex, supervisorKey) > 0).length;
+                        const groupEnd = index + 1 === rows.length || supervisorKey(rows[index + 1]) !== supervisorKey(row);
                         return (
-                        <tr key={`${row.requestId}-${index}`}>
-                          <td className="daily-report-no">{index + 1}</td>
+                        <tr key={`${row.requestId}-${index}`} className={groupEnd ? "driver-group-end" : undefined}>
+                          {supervisorSpan > 0 && <td className="daily-report-no daily-report-number" rowSpan={supervisorSpan}>{driverNo}</td>}
                           {supervisorSpan > 0 && <td className="daily-report-span" rowSpan={supervisorSpan}>{row.supervisor || "Unassigned"}</td>}
                           {plateSpan > 0 && <td className="daily-report-span" rowSpan={plateSpan}>{row.vehicle || "–"}</td>}
                           {routeSpan > 0 && <td className="daily-report-span" rowSpan={routeSpan}>{row.route || "–"}</td>}
                           <td>{paymentRequestItemLines(row.item, row.description).map((line, lineIndex) => <div key={lineIndex}>{line}</div>)}</td>
-                          <td className="daily-report-center">{row.quantity}</td>
+                          <td className="daily-report-center daily-report-number">{row.quantity}</td>
                           <td className="daily-report-money">{money(row.amount)}</td>
                           <td className="daily-report-money green">{money(row.lineTotal)}</td>
+                          {supervisorSpan > 0 && <td className="daily-report-span daily-report-money" rowSpan={supervisorSpan}>{money(driverRequestedTotals.get(row.supervisor) || 0)}</td>}
                           <td></td>
                         </tr>
                         );
@@ -1706,6 +1662,7 @@ export default function ReportsPage() {
                         <td colSpan={7}></td>
                         <td className="daily-report-total-label">Total</td>
                         <td className="daily-report-total-value">{money(dailySupervisorTotal)}</td>
+                        <td></td>
                       </tr>
                     </tfoot>
                   )}
@@ -1794,175 +1751,17 @@ export default function ReportsPage() {
         )}
 
         {tab === "daily-profit" && dailyProfit && (
-          <div style={{ display: "grid", gap: 16 }}>
-            {dailyProfit._warning && <div className="login-error">{dailyProfit._warning}</div>}
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(160px,1fr))", gap: 12 }}>
-              <div className="card"><div className="card-label">Report Date</div><div className="card-value">{dailyProfit.report_date || "No financial date"}</div></div>
-              <div className="card"><div className="card-label">Vehicles</div><div className="card-value">{dailyProfit.totals.vehicle_count}</div></div>
-              <div className="card"><div className="card-label">Revenue</div><div className="card-value green">{money(dailyProfit.totals.revenue_total)}</div></div>
-              {dailyProfit.totals.actual_total !== undefined && dailyProfit.totals.actual_total > 0 && (
-                <div className="card"><div className="card-label">Actual Revenue</div><div className="card-value green">{money(dailyProfit.totals.actual_total)}</div></div>
-              )}
-              <div className="card"><div className="card-label">Unconfirmed</div><div className="card-value">{money(dailyProfit.totals.unconfirmed_total || 0)}</div></div>
-              <div className="card"><div className="card-label">Cost</div><div className="card-value">{money(dailyProfit.totals.cost_total)}</div></div>
-              <div className="card"><div className="card-label">Posted Profit</div><div className={`card-value ${dailyProfit.totals.net_profit_total >= 0 ? "green" : "red"}`}>{money(dailyProfit.totals.net_profit_total)}</div></div>
-            </div>
-            <div className="panel">
-              <div className="panel-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                <div className="panel-title">Daily Vehicle Profit</div>
-                {isMgr && (
-                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                    {customSaveStatus === "saving" && (
-                      <span style={{ fontSize: 12, color: "var(--primary)", display: "flex", alignItems: "center", gap: 4 }}>
-                        <RefreshCw size={13} className="spin" /> Saving to VPS...
-                      </span>
-                    )}
-                    {customSaveStatus === "saved" && (
-                      <span style={{ fontSize: 12, color: "#16a34a", fontWeight: 600 }}>✓ Saved to VPS</span>
-                    )}
-                    {customSaveStatus === "error" && (
-                      <span style={{ fontSize: 12, color: "#dc2626", fontWeight: 600 }}>⚠ Save failed</span>
-                    )}
-                    <button
-                      className="fleet-btn fleet-btn-secondary"
-                      style={{ padding: "4px 12px", fontSize: 12, minHeight: 30 }}
-                      onClick={saveAllDailyCustomRows}
-                      disabled={customSaveStatus === "saving"}
-                    >
-                      Save All Changes
-                    </button>
-                  </div>
-                )}
-              </div>
-              <div style={{ padding: "16px 24px 0", fontStyle: "italic", fontWeight: "bold" }}>
-                Date - {dailyProfit.report_date || "No financial date"}
-              </div>
-              <div style={{ overflowX: "auto", padding: "16px 24px 24px" }}>
-                <table className="fleet-table daily-profit-table" style={{ border: "1px solid var(--border)", borderCollapse: "collapse", width: "100%", fontSize: 13 }}>
-                  <thead>
-                    <tr>
-                      {["No", "Driver", "Plate", "Route", "Total Daily Revenue", "Cost", "Actual Daily Revenue", "Remark"].map((h, index) => (
-                        <th key={`${h}-${index}`} style={{ border: "1px solid var(--border)", padding: "8px 12px", fontStyle: "italic", fontWeight: "normal", textAlign: index === 1 ? "left" : "center", backgroundColor: "transparent" }}>
-                          {h}
-                          {isMgr && (index === 6 || index === 7) && (
-                            <Pencil size={11} style={{ display: "inline", marginLeft: 4, opacity: 0.6 }} />
-                          )}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {dailyVisibleRows.length === 0 ? (
-                      <tr>
-                        <td
-                          colSpan={8}
-                          style={{
-                            border: "1px solid var(--border)",
-                            padding: "18px 12px",
-                            textAlign: "center",
-                            fontStyle: "italic",
-                            color: "var(--muted)",
-                          }}
-                        >
-                          No revenue or expense rows found for this date.
-                        </td>
-                      </tr>
-                    ) : dailyVisibleRows.map((r) => {
-                      const rowKey = r.row_key || `${r.plate_number}:${r.trip_id || r.no}`;
-                      return (
-                        <tr key={rowKey}>
-                          <td style={{ border: "1px solid var(--border)", padding: "6px 12px", textAlign: "center", fontStyle: "italic" }}>{r.no}</td>
-                          <td style={{ border: "1px solid var(--border)", padding: "6px 12px" }}>{r.driver_name}</td>
-                          <td style={{ border: "1px solid var(--border)", padding: "6px 12px" }}>{r.plate_number}</td>
-                          <td style={{ border: "1px solid var(--border)", padding: "6px 12px", fontStyle: "italic" }}>{r.remarks}</td>
-                          <td style={{ border: "1px solid var(--border)", padding: "6px 12px", textAlign: "right" }}>
-                            {money(r.rent_amount || 0)}
-                            {(r.unconfirmed_amount || 0) > 0 && (
-                              <div className="muted" style={{ fontSize: 11 }}>Unconfirmed {money(r.unconfirmed_amount || 0)}</div>
-                            )}
-                          </td>
-                          <td style={{ border: "1px solid var(--border)", padding: "6px 12px", textAlign: "right" }}>{r.daily_total_cost ? money(r.daily_total_cost) : "—"}</td>
-                          <td style={{ border: "1px solid var(--border)", padding: isMgr ? "4px 8px" : "6px 12px", textAlign: "right" }}>
-                            {isMgr ? (
-                              <input
-                                type="text"
-                                className="fleet-input"
-                                value={r.actual ?? ""}
-                                placeholder="0.00"
-                                onChange={(e) => updateDailyProfitCell(rowKey, "actual", e.target.value)}
-                                onBlur={() => saveDailyCustomRow(r)}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter") {
-                                    (e.target as HTMLInputElement).blur();
-                                  }
-                                }}
-                                style={{
-                                  width: "100%",
-                                  minWidth: 90,
-                                  padding: "4px 8px",
-                                  fontSize: 12,
-                                  textAlign: "right",
-                                  minHeight: 28,
-                                  height: 28,
-                                }}
-                              />
-                            ) : (
-                              r.actual !== undefined && r.actual !== null && String(r.actual).trim() !== ""
-                                ? (isNaN(Number(r.actual)) ? r.actual : money(Number(r.actual)))
-                                : "—"
-                            )}
-                          </td>
-                          <td style={{ border: "1px solid var(--border)", padding: isMgr ? "4px 8px" : "6px 12px", fontStyle: isMgr ? "normal" : "italic" }}>
-                            {isMgr ? (
-                              <input
-                                type="text"
-                                className="fleet-input"
-                                value={r.remark ?? r.revenue_description ?? ""}
-                                placeholder="Remark..."
-                                onChange={(e) => updateDailyProfitCell(rowKey, "remark", e.target.value)}
-                                onBlur={() => saveDailyCustomRow(r)}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter") {
-                                    (e.target as HTMLInputElement).blur();
-                                  }
-                                }}
-                                style={{
-                                  width: "100%",
-                                  minWidth: 140,
-                                  padding: "4px 8px",
-                                  fontSize: 12,
-                                  minHeight: 28,
-                                  height: 28,
-                                }}
-                              />
-                            ) : (
-                              r.remark || r.revenue_description || ""
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                  {dailyProfit.rows.length > 0 && (
-                    <tfoot>
-                      <tr className="daily-profit-totals">
-                        <th scope="row" colSpan={4}>Totals for displayed rows</th>
-                        <td aria-label="Total revenue">{money(dailyVisibleTotals.revenue)}</td>
-                        <td aria-label="Total cost">{money(dailyVisibleTotals.cost)}</td>
-                        <td aria-label="Total actual revenue">{money(dailyVisibleTotals.actual)}</td>
-                        <td />
-                      </tr>
-                      <tr>
-                        <td colSpan={8} style={{ border: "1px solid var(--border)", padding: "8px 12px", backgroundColor: "#7fe57f", color: "#000", fontWeight: "bold", textAlign: "left", fontStyle: "italic" }}>
-                          Profit {money(dailyProfit.totals.net_profit_total)}
-                        </td>
-                      </tr>
-                    </tfoot>
-                  )}
-                </table>
-              </div>
-            </div>
-          </div>
+          <ManagementDailyReport
+            rows={dailyVisibleRows}
+            reportDate={dailyProfit.report_date || dailyDate || "Latest"}
+            warning={dailyProfit._warning}
+            editable={isMgr}
+            saveStatus={customSaveStatus}
+            onSaveAll={saveAllDailyCustomRows}
+            onActualChange={(rowKey, value) => updateDailyProfitCell(rowKey, "actual", value)}
+            onRemarkChange={(rowKey, value) => updateDailyProfitCell(rowKey, "remark", value)}
+            onCommit={(row) => saveDailyCustomRow(row)}
+          />
         )}
 
         {/* ── WhatsApp Reports ── */}

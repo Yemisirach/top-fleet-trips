@@ -1,4 +1,4 @@
-export const serviceWorkerSource = String.raw`const CACHE_VERSION = "v10";
+export const serviceWorkerSource = String.raw`const CACHE_VERSION = "v31";
 const STATIC_CACHE = "top-fleet-static-" + CACHE_VERSION;
 const PAGE_CACHE = "top-fleet-pages-" + CACHE_VERSION;
 const API_CACHE = "top-fleet-api-" + CACHE_VERSION;
@@ -26,6 +26,7 @@ self.addEventListener("activate", (event) => {
     const keys = await caches.keys();
     await Promise.all(keys.filter((key) => !keep.has(key)).map((key) => caches.delete(key)));
     await self.clients.claim();
+    startDeviceSync();
   })());
 });
 
@@ -93,19 +94,16 @@ async function savedPageFirst(event, request) {
       throw new Error("offline");
     }
   }
-  const cached = await cache.match(key);
-  const update = fetch(request).then((fresh) => {
+  try {
+    const fresh = await fetch(request);
     if (fresh && fresh.ok && bodyMatches(kind, fresh)) cache.put(key, fresh.clone()).catch(() => undefined);
-    return fresh;
-  }).catch(() => undefined);
-  if (cached && cached.ok && bodyMatches(kind, cached)) {
-    event.waitUntil(update);
-    const headers = new Headers(cached.headers);
-    headers.set("X-Fleet-Cached", "1");
-    return new Response(cached.body, { status: cached.status, statusText: cached.statusText, headers });
+    if (fresh && fresh.ok) return fresh;
+  } catch {
+    const saved = await cache.match(key);
+    if (saved && saved.ok && bodyMatches(kind, saved)) return saved;
   }
-  const fresh = await update;
-  if (fresh) return fresh;
+  const cached = await cache.match(key);
+  if (cached && cached.ok && bodyMatches(kind, cached)) return cached;
   if (request.mode === "navigate") return offlinePage();
   throw new Error("offline");
 }
@@ -142,4 +140,143 @@ self.addEventListener("fetch", (event) => {
   if (request.mode === "navigate" || request.headers.get("X-Fleet-Page") === "1" || url.searchParams.has("_rsc") || request.headers.get("RSC") === "1") {
     event.respondWith(savedPageFirst(event, request));
   }
+});
+
+const IDB_NAME = "top-fleet";
+const IDB_STORE = "copies";
+const PLAN_KEY = "__fleet_sync_plan";
+const FALLBACK_TARGETS = [
+  { url: "/api/dashboard/full?mode=live", cacheKey: "dashboard:live:journey-routes-full-odoo-v11-own-receivable-only" },
+  { url: "/api/dashboard/mayet/vehicles", cacheKey: "dashboard:mayet:vehicles" },
+  { url: "/api/reports/payment-requests", cacheKey: "reports:payment-requests:odoo-db-v7-approve" },
+  { url: "/api/reports/current-location", cacheKey: "reports:current-location-supervised-v2" },
+  { url: "/api/reports/current-location-summary", cacheKey: "reports:current-location-summary-supervised-v5" },
+  { url: "/api/reports/daily-profit", cacheKey: "reports:daily-profit-v13:latest" },
+  { url: "/api/reports/daily-profit", cacheKey: "reports:daily-profit:latest" },
+  { url: "/api/dashboard/gps-places", cacheKey: "dashboard:gps-places" }
+];
+let deviceSyncing = false;
+let deviceTimer = 0;
+
+function openCopies() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(IDB_NAME, 1);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE, { keyPath: "key" });
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function idbGet(key) {
+  const db = await openCopies();
+  const row = await new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, "readonly");
+    const request = tx.objectStore(IDB_STORE).get(key);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  db.close();
+  return row && row.data;
+}
+
+async function idbPutRow(key, data) {
+  const db = await openCopies();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, "readwrite");
+    tx.objectStore(IDB_STORE).put({ key, data, storedAt: new Date().toISOString() });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+}
+
+async function idbKeys() {
+  const db = await openCopies();
+  const keys = await new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, "readonly");
+    const request = tx.objectStore(IDB_STORE).getAllKeys();
+    request.onsuccess = () => resolve(request.result || []);
+    request.onerror = () => reject(request.error);
+  });
+  db.close();
+  return keys;
+}
+
+function savedCopyUrl(url) {
+  const parts = String(url || "").split("?");
+  const params = new URLSearchParams(parts[1] || "");
+  params.delete("refresh");
+  const next = params.toString();
+  return next ? parts[0] + "?" + next : parts[0];
+}
+
+async function devicePlan() {
+  const saved = await idbGet(PLAN_KEY);
+  if (saved && saved.scope && Array.isArray(saved.targets) && saved.targets.length) return saved;
+  const keys = await idbKeys();
+  const scopes = Array.from(new Set(keys.map((key) => {
+    const match = /^user-v2:[^:]+:/.exec(String(key));
+    return match ? match[0] : "";
+  }).filter(Boolean)));
+  if (scopes.length !== 1) return null;
+  return { scope: scopes[0], targets: FALLBACK_TARGETS };
+}
+
+async function fetchSaved(url) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    return await fetch(savedCopyUrl(url), { credentials: "include", cache: "no-store", signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function writeDeviceCopies() {
+  if (deviceSyncing) return;
+  deviceSyncing = true;
+  try {
+    const plan = await devicePlan();
+    if (!plan) return;
+    const targets = plan.targets.slice();
+    await Promise.all(Array.from({ length: 3 }, async () => {
+      for (let target = targets.shift(); target; target = targets.shift()) {
+        try {
+          const res = await fetchSaved(target.url);
+          if (!res.ok) continue;
+          const data = await res.json();
+          await idbPutRow(plan.scope + target.cacheKey, data);
+        } catch (error) { /* Keep the saved copy already on this device. */ }
+      }
+    }));
+    const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    windows.forEach((client) => client.postMessage({ type: "fleet-idb-saved" }));
+  } finally {
+    deviceSyncing = false;
+  }
+}
+
+function startDeviceSync() {
+  if (!deviceTimer) deviceTimer = setInterval(() => { void writeDeviceCopies(); }, 30000);
+  return writeDeviceCopies();
+}
+
+self.addEventListener("message", (event) => {
+  const data = event.data || {};
+  if (data.type !== "fleet-idb-arm") return;
+  event.waitUntil((async () => {
+    if (data.plan && data.plan.scope && Array.isArray(data.plan.targets)) await idbPutRow(PLAN_KEY, data.plan);
+    await startDeviceSync();
+  })());
+});
+
+self.addEventListener("sync", (event) => {
+  if (event.tag === "fleet-idb") event.waitUntil(writeDeviceCopies());
+});
+
+self.addEventListener("periodicsync", (event) => {
+  if (event.tag === "fleet-idb") event.waitUntil(writeDeviceCopies());
 });`;

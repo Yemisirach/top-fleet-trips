@@ -59,12 +59,14 @@ if not AUTH_SECRET or AUTH_SECRET == "change-this-fleet-auth-secret":
 
 ROLE_BY_LOGIN = {
     "danat.yoh": "manager",
+    "danat@topwaterethiopia.com": "manager",
     "alula.yem": "supervisor",
     "barbra.sem": "salesperson",
     "getnet.topwhaterethiopia.com": "manager",
 }
 
 NAME_BY_LOGIN = {
+    "danat@topwaterethiopia.com": "danat.yoh",
     "getnet.topwhaterethiopia.com": "Getnet",
 }
 
@@ -76,10 +78,8 @@ SUPERVISOR_NAMES = (
     "Abebe Melaku",
     "Bilisuma Getachew",
     "Eyuel H.",
-    "Nigatu B.",
     "Hikma K.",
     "Minase Z.",
-    "Kerudin J.",
 )
 
 
@@ -98,6 +98,19 @@ for _supervisor_name in SUPERVISOR_NAMES:
     for _login in _supervisor_login_keys(_supervisor_name):
         ROLE_BY_LOGIN[_login] = "supervisor"
         NAME_BY_LOGIN[_login] = _supervisor_name
+
+# Same person can sign in with the name aliases above or this email.
+SUPERVISOR_EMAILS = {
+    "ketoran@topwaterethiopia.com": "Ketoran Tamana",
+    "achalu@topwaterethiopia.com": "Achalu Jifara",
+    "dawit@topwaterethiopia.com": "Dawit Gelana",
+    "abebe@topwaterethiopia.com": "Abebe Melaku",
+    "eyuel@topwaterethiopia.com": "Eyuel H.",
+    "bilisuma@topwaterethiopia.com": "Bilisuma Getachew",
+}
+for _email, _supervisor_name in SUPERVISOR_EMAILS.items():
+    ROLE_BY_LOGIN[_email] = "supervisor"
+    NAME_BY_LOGIN[_email] = _supervisor_name
 
 
 # Load users from environment; passwords MUST be bcrypt hashed externally.
@@ -141,6 +154,10 @@ for _supervisor_name in SUPERVISOR_NAMES:
         if _login in USERS:
             USERS[_login]["role"] = "supervisor"
             USERS[_login]["name"] = _supervisor_name
+for _email, _supervisor_name in SUPERVISOR_EMAILS.items():
+    if _email in USERS:
+        USERS[_email]["role"] = "supervisor"
+        USERS[_email]["name"] = _supervisor_name
 
 
 
@@ -274,6 +291,10 @@ def verify_token(token: str) -> Optional[dict]:
         return None
     if not payload.get("username") or not payload.get("role"):
         return None
+    removed_login = str(payload.get("username") or "").strip().lower()
+    removed_name = str(payload.get("name") or "").strip().lower()
+    if removed_login.startswith("nigatu") or removed_login.startswith("kerudin") or removed_name in {"nigatu b.", "kerudin j."}:
+        return None
     return public_user(payload)
 
 
@@ -297,10 +318,27 @@ async def require_manager(user: dict = Depends(require_user)) -> dict:
     return user
 
 
+def _matching_local_user(login: str, password: str) -> Optional[dict]:
+    user = USERS.get(login)
+    if not user:
+        return None
+    stored = str(user.get("password") or "")
+    if stored.startswith("$2b$") or stored.startswith("$2a$"):
+        return user if _verify_password(password, stored) else None
+    if os.getenv("FLEET_INSECURE_DEV") == "1" and hmac.compare_digest(stored, str(password)):
+        return user
+    return None
+
+
 async def authenticate(username: str, password: str) -> Optional[dict]:
     login = (username or "").strip().lower()
     if not login or not password:
         return None
+
+    # App passwords must sign in while Odoo or the database is down.
+    local = _matching_local_user(login, password)
+    if local:
+        return {**local, "auth_source": "app"}
 
     odoo_uid = None
     try:

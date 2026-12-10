@@ -1,4 +1,5 @@
 {
+  "id": "/",
   "name": "TOP Fleet",
   "short_name": "TOP Fleet",
   "description": "Fleet management dashboard for Topwater Ethiopia.",
@@ -10,6 +11,12 @@
   "theme_color": "#08101d",
   "categories": ["business", "productivity", "utilities"],
   "icons": [
+    {
+      "src": "/pwa-icon-180.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any"
+    },
     {
       "src": "/pwa-icon-192.png",
       "sizes": "192x192",

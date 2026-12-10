@@ -15,7 +15,7 @@ from app.services.journey_assembly import build_journeys, fetch_trip_rows, journ
 router = APIRouter()
 
 
-def _find_journey(journeys: list[dict], journey_id: str) -> dict | None:
+def _find_journey(journeys: list[dict], journey_id: str) -> Optional[dict]:
     journey_key = str(journey_id)
     for journey in journeys:
         if str(journey.get("id")) == journey_key:
@@ -30,7 +30,7 @@ def _find_journey(journeys: list[dict], journey_id: str) -> dict | None:
     return None
 
 
-def _iso(value: Any) -> str | None:
+def _iso(value: Any) -> Optional[str]:
     return value.isoformat() if hasattr(value, "isoformat") else value
 
 

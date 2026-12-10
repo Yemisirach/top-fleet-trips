@@ -41,13 +41,13 @@ def _dashboard_cache() -> dict:
     return {}
 
 
-def assigned_plate_keys(user: Optional[dict]) -> Optional[set[str]]:
-    name = supervisor_name(user)
-    if not name:
-        return None
+_plate_key_memo: dict[str, tuple[str, set[str]]] = {}
+
+
+def _plates_for(name: str, payload: dict) -> set[str]:
     keys: set[str] = set()
-    payload = _dashboard_cache()
-    for row in list(payload.get("vehicle_locations") or []) + list(payload.get("recent_journeys") or []) + list(payload.get("all_trip_rows") or []):
+    rows = list(payload.get("vehicle_locations") or []) + list(payload.get("recent_journeys") or []) + list(payload.get("all_trip_rows") or [])
+    for row in rows:
         if not isinstance(row, dict) or not names_match(row.get("supervisor_name"), name):
             continue
         plate = row.get("vehicle_plate") or row.get("license_plate")
@@ -63,13 +63,35 @@ def assigned_plate_keys(user: Optional[dict]) -> Optional[set[str]]:
     return keys
 
 
-def row_assigned(row: dict, user: Optional[dict]) -> bool:
+def assigned_plate_keys(user: Optional[dict], payload: Optional[dict] = None) -> Optional[set[str]]:
+    """Plate keys for one supervisor. Parse the saved dashboard once, not once per row."""
+    name = supervisor_name(user)
+    if not name:
+        return None
+    if payload is not None:
+        return _plates_for(name, payload)
+    token = ""
+    try:
+        from app.core.server_cache import cache_stored_at
+        token = cache_stored_at("fleet:dashboard:full:v7") or ""
+    except Exception:
+        token = ""
+    remembered = _plate_key_memo.get(name)
+    if remembered and remembered[0] == token:
+        return remembered[1]
+    keys = _plates_for(name, _dashboard_cache())
+    _plate_key_memo[name] = (token, keys)
+    return keys
+
+
+def row_assigned(row: dict, user: Optional[dict], keys: Optional[set[str]] = None) -> bool:
     name = supervisor_name(user)
     if not name:
         return True
     if names_match(row.get("supervisor_name"), name):
         return True
-    keys = assigned_plate_keys(user) or set()
+    if keys is None:
+        keys = assigned_plate_keys(user) or set()
     vehicle_id = str(row.get("vehicle_id") or "").strip()
     if vehicle_id and f"id:{vehicle_id}" in keys:
         return True
@@ -92,11 +114,12 @@ def scope_dashboard(payload: dict, user: Optional[dict]) -> dict:
     if not name or not isinstance(payload, dict):
         return payload
     scoped = dict(payload)
-    locations = [row for row in scoped.get("vehicle_locations") or [] if isinstance(row, dict) and row_assigned(row, user)]
-    journeys = [row for row in scoped.get("recent_journeys") or [] if isinstance(row, dict) and row_assigned(row, user)]
-    trips = [row for row in scoped.get("all_trip_rows") or [] if isinstance(row, dict) and row_assigned(row, user)]
-    conflicts = [row for row in scoped.get("vehicle_conflicts") or [] if isinstance(row, dict) and row_assigned(row, user)]
-    driver_conflicts = [row for row in scoped.get("driver_conflicts") or [] if isinstance(row, dict) and row_assigned(row, user)]
+    keys = assigned_plate_keys(user, payload) or set()
+    locations = [row for row in scoped.get("vehicle_locations") or [] if isinstance(row, dict) and row_assigned(row, user, keys)]
+    journeys = [row for row in scoped.get("recent_journeys") or [] if isinstance(row, dict) and row_assigned(row, user, keys)]
+    trips = [row for row in scoped.get("all_trip_rows") or [] if isinstance(row, dict) and row_assigned(row, user, keys)]
+    conflicts = [row for row in scoped.get("vehicle_conflicts") or [] if isinstance(row, dict) and row_assigned(row, user, keys)]
+    driver_conflicts = [row for row in scoped.get("driver_conflicts") or [] if isinstance(row, dict) and row_assigned(row, user, keys)]
     status_counts: dict[str, int] = {}
     for row in journeys:
         state = str(row.get("state") or row.get("status") or "draft").strip().lower() or "draft"
@@ -142,17 +165,19 @@ def scope_dashboard(payload: dict, user: Optional[dict]) -> dict:
 def scope_location_rows(rows: list[dict], user: Optional[dict]) -> list[dict]:
     if supervisor_name(user) is None:
         return rows
-    return [row for row in rows if isinstance(row, dict) and row_assigned(row, user)]
+    keys = assigned_plate_keys(user) or set()
+    return [row for row in rows if isinstance(row, dict) and row_assigned(row, user, keys)]
 
 
 def scope_location_summary(payload: dict, user: Optional[dict]) -> dict:
     if supervisor_name(user) is None or not isinstance(payload, dict):
         return payload
+    keys = assigned_plate_keys(user) or set()
     locations = []
     for group in payload.get("locations") or []:
         if not isinstance(group, dict):
             continue
-        vehicles = [row for row in group.get("vehicles") or [] if isinstance(row, dict) and row_assigned(row, user)]
+        vehicles = [row for row in group.get("vehicles") or [] if isinstance(row, dict) and row_assigned(row, user, keys)]
         if not vehicles:
             continue
         item = dict(group)
