@@ -1658,10 +1658,8 @@ async def daily_profit_report(
                 SELECT pr.trip_id, COALESCE(pr.amount_birr, pr.amount, 0) AS amount
                 FROM payment_request pr
                 WHERE COALESCE(pr.amount_birr, pr.amount, 0) <> 0
-                  AND (
-                    (pr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                    OR (pr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                  )
+                  AND (pr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
+                  AND pr.approve_date IS NOT NULL
                 UNION ALL
                 SELECT el.trip_id, COALESCE(el.total_expense, 0)
                 FROM trip_expense_line el
@@ -1673,10 +1671,8 @@ async def daily_profit_report(
                     SELECT 1 FROM payment_request pr
                     WHERE pr.trip_id = el.trip_id
                       AND COALESCE(pr.amount_birr, pr.amount, 0) <> 0
-                      AND (
-                        (pr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                        OR (pr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                      )
+                      AND (pr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
+                      AND pr.approve_date IS NOT NULL
                   )
             ) erp_cost
             GROUP BY trip_id

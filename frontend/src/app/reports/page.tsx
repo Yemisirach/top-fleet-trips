@@ -149,6 +149,8 @@ export default function ReportsPage() {
   const [financePeriod, setFinancePeriod] = useState("daily");
   const [financeGroupBy, setFinanceGroupBy] = useState("all");
   const [dailyProfit, setDailyProfit] = useState<DailyProfit | null>(null);
+  const dailyEditLock = useRef(false);
+  const dailyEditGen = useRef(0);
   const [dailyDate, setDailyDate] = useState(addisTodayKey);
   const fleetUser = useFleetUser();
   const isMgr = isManager(fleetUser);
@@ -595,6 +597,8 @@ export default function ReportsPage() {
     if (!isMgr || !dailyProfit) return;
     const reportDate = dailyProfit.report_date || dailyDate || new Date().toISOString().slice(0, 10);
     const rowKey = row.row_key || `${row.plate_number}:${row.trip_id || row.no}`;
+    dailyEditLock.current = true;
+    dailyEditGen.current += 1;
     setCustomSaveStatus("saving");
     try {
       await fetchJson(`${API_BASE}/reports/daily-profit/custom`, {
@@ -614,12 +618,16 @@ export default function ReportsPage() {
     } catch (err) {
       console.error("Failed to save daily custom entry to VPS", err);
       setCustomSaveStatus("error");
+    } finally {
+      dailyEditLock.current = false;
     }
   }, [isMgr, dailyProfit, dailyDate]);
 
   const saveAllDailyCustomRows = useCallback(async () => {
     if (!isMgr || !dailyProfit || !dailyProfit.rows.length) return;
     const reportDate = dailyProfit.report_date || dailyDate || new Date().toISOString().slice(0, 10);
+    dailyEditLock.current = true;
+    dailyEditGen.current += 1;
     setCustomSaveStatus("saving");
     try {
       const updates = dailyProfit.rows.map((r) => ({
@@ -642,6 +650,8 @@ export default function ReportsPage() {
     } catch (err) {
       console.error("Failed to save all custom entries to VPS", err);
       setCustomSaveStatus("error");
+    } finally {
+      dailyEditLock.current = false;
     }
   }, [isMgr, dailyProfit, dailyDate]);
 
@@ -694,8 +704,10 @@ export default function ReportsPage() {
         setFinanceSummary(data);
       } else if (t === "daily-profit") {
         const day = dailyDate || addisTodayKey();
+        const editGen = dailyEditGen.current;
         const data = await fetchCachedJson<DailyProfit>(`${API_BASE}/reports/daily-profit?report_date=${day}`, undefined, { ttlMs: 0, cacheKey: `reports:daily-profit-v27:${day}`, forceRefresh: true, ignoreSaved: true, timeoutMs: 25_000 });
         if (String(data.report_date || "").slice(0, 10) !== day) return;
+        if (dailyEditLock.current || editGen !== dailyEditGen.current) return;
         setDailyProfit(data);
       } else if (t === "whatsapp-reports") {
         let prs = paymentRequests;
@@ -1761,6 +1773,7 @@ export default function ReportsPage() {
             onActualChange={(rowKey, value) => updateDailyProfitCell(rowKey, "actual", value)}
             onRemarkChange={(rowKey, value) => updateDailyProfitCell(rowKey, "remark", value)}
             onCommit={(row) => saveDailyCustomRow(row)}
+            onEditingChange={(editing) => { dailyEditLock.current = editing; if (editing) dailyEditGen.current += 1; }}
           />
         )}
 

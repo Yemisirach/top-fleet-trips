@@ -332,6 +332,7 @@ export default function ManagementDailyReport({
   onActualChange,
   onRemarkChange,
   onCommit,
+  onEditingChange,
 }: {
   rows: DailyProfitRow[];
   reportDate: string;
@@ -342,6 +343,7 @@ export default function ManagementDailyReport({
   onActualChange: (rowKey: string, value: string) => void;
   onRemarkChange: (rowKey: string, value: string) => void;
   onCommit: (row: DailyProfitRow) => void;
+  onEditingChange?: (editing: boolean) => void;
 }) {
   const totals = managementTotals(rows);
   return (
@@ -392,12 +394,12 @@ export default function ManagementDailyReport({
                   <td style={{ border: "1px solid #d5deef", padding: "6px 8px", textAlign: "right" }}>{amount(Number(row.daily_total_cost || 0))}</td>
                   <td style={{ border: "1px solid #d5deef", padding: editable ? "4px 8px" : "6px 8px", textAlign: "right" }}>
                     {editable ? (
-                      <input className="fleet-input" type="text" value={row.actual ?? ""} placeholder="" onChange={(event) => onActualChange(key, event.target.value)} onBlur={() => onCommit(row)} onKeyDown={(event) => { if (event.key === "Enter") (event.target as HTMLInputElement).blur(); }} style={{ width: "100%", minWidth: 90, textAlign: "right", minHeight: 28, height: 28, padding: "4px 8px" }} />
+                      <input className="fleet-input" type="text" value={row.actual ?? ""} placeholder="" onFocus={() => onEditingChange?.(true)} onChange={(event) => onActualChange(key, event.target.value)} onBlur={(event) => onCommit({ ...row, actual: event.currentTarget.value })} onKeyDown={(event) => { if (event.key === "Enter") (event.target as HTMLInputElement).blur(); }} style={{ width: "100%", minWidth: 90, textAlign: "right", minHeight: 28, height: 28, padding: "4px 8px" }} />
                     ) : typeof actual === "number" ? amount(actual) : actual}
                   </td>
                   <td style={{ border: "1px solid #d5deef", padding: editable ? "4px 8px" : "6px 8px", whiteSpace: "normal", minWidth: 180 }}>
                     {editable ? (
-                      <textarea className="fleet-input" value={remarkLines(remarkValue(row)).join("\n")} rows={Math.max(2, remarkLines(remarkValue(row)).length)} onChange={(event) => onRemarkChange(key, event.target.value)} onBlur={() => onCommit(row)} style={{ width: "100%", minWidth: 220, minHeight: 56, height: "auto", lineHeight: 1.35, whiteSpace: "pre-wrap", resize: "vertical", padding: "4px 8px" }} />
+                      <textarea className="fleet-input" value={remarkLines(remarkValue(row)).join("\n")} rows={Math.max(2, remarkLines(remarkValue(row)).length)} onFocus={() => onEditingChange?.(true)} onChange={(event) => onRemarkChange(key, event.target.value)} onBlur={(event) => onCommit({ ...row, remark: event.currentTarget.value })} style={{ width: "100%", minWidth: 220, minHeight: 56, height: "auto", lineHeight: 1.35, whiteSpace: "pre-wrap", resize: "vertical", padding: "4px 8px" }} />
                     ) : remarkLines(remarkValue(row)).map((line) => <div key={line}>{line}</div>)}
                   </td>
                 </tr>

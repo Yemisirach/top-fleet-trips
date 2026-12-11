@@ -4,6 +4,8 @@ import asyncio
 import logging
 import sys
 import os
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 # Add backend path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
@@ -44,6 +46,13 @@ async def _refresh(name: str, cache_key: str, call) -> bool:
     return bool(after and after != before)
 
 
+async def _store_operation_cost_split(db):
+    from app.routers.supervisor import store_operation_cost_split
+
+    day = datetime.now(ZoneInfo("Africa/Addis_Ababa")).date()
+    return await store_operation_cost_split(db, day)
+
+
 async def sync_fleet_store(source: str) -> dict:
     """Refresh the saved fleet copy. One dataset at a time, so the pool stays free."""
     jobs = [
@@ -61,6 +70,7 @@ async def sync_fleet_store(source: str) -> dict:
         ("trips", "fleet:trips:list:v1:0:500", lambda db: list_trips(skip=0, limit=500, refresh=True, db=db)),
         ("vehicles", "fleet:vehicles:list:v1:0:500", lambda db: list_vehicles(skip=0, limit=500, refresh=True, db=db)),
         ("journeys", "fleet:journeys:list:v3::::::True", lambda db: get_journeys(plate=None, driver=None, from_date=None, to_date=None, status=None, include_trips=True, refresh=True, db=db)),
+        ("operation-cost-split", f"fleet:reports:operation-cost-split:v1:{datetime.now(ZoneInfo('Africa/Addis_Ababa')).date().isoformat()}", _store_operation_cost_split),
     ]
     stored: list[str] = []
     failed: list[str] = []

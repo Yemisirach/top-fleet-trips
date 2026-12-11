@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime
 from typing import Awaitable, Callable
+from zoneinfo import ZoneInfo
 
 from app.core.database import AsyncSessionLocal, database_port_open
 from app.core.server_cache import cache_mark_synced, cache_stored_at, cache_sync_status
@@ -41,6 +43,13 @@ async def _refresh(name: str, cache_key: str, call: Callable[[object], Awaitable
     return bool(after and after != before)
 
 
+async def _store_operation_cost_split(db) -> dict:
+    from app.routers.supervisor import store_operation_cost_split
+
+    day = datetime.now(ZoneInfo("Africa/Addis_Ababa")).date()
+    return await store_operation_cost_split(db, day)
+
+
 async def sync_fleet_store(source: str) -> dict:
     """Refresh saved copies with bounded concurrency, leaving pool capacity for reads."""
     if not database_port_open():
@@ -70,6 +79,7 @@ async def sync_fleet_store(source: str) -> dict:
             ("trips", "fleet:trips:list:v1:0:500", lambda db: list_trips(skip=0, limit=500, refresh=True, db=db)),
             ("vehicles", "fleet:vehicles:list:v1:0:500", lambda db: list_vehicles(skip=0, limit=500, refresh=True, db=db)),
             ("journeys", "fleet:journeys:list:v3::::::True", lambda db: get_journeys(plate=None, driver=None, from_date=None, to_date=None, status=None, include_trips=True, refresh=True, db=db)),
+            ("operation-cost-split", f"fleet:reports:operation-cost-split:v1:{datetime.now(ZoneInfo('Africa/Addis_Ababa')).date().isoformat()}", _store_operation_cost_split),
         ]
         stored: list[str] = []
         failed: list[str] = []
