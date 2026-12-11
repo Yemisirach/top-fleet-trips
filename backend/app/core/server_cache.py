@@ -23,7 +23,7 @@ def _redis():
     if _client is not None:
         return _client
     try:
-        _client = redis_client.Redis.from_url(get_settings().redis_url, decode_responses=True)
+        _client = redis_client.Redis.from_url(get_settings().redis_url, decode_responses=True, socket_connect_timeout=1, socket_timeout=1, retry_on_timeout=False)
         return _client
     except Exception:
         return None

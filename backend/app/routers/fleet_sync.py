@@ -34,7 +34,7 @@ async def fleet_shared_copy(
 ) -> dict:
     """One server copy for every manager browser. Redis only. Does not touch live Odoo or the header time."""
     today = datetime.now(ADDIS).date().isoformat()
-    profit_key = "fleet:reports:daily-profit:v27:today"
+    profit_key = "fleet:reports:daily-profit:v28:today"
     dash_key = "fleet:dashboard:full:v7"
     profit = _saved(profit_key)
     report_date = today

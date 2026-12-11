@@ -74,7 +74,7 @@ async def sync_fleet_store(source: str) -> dict:
             ("finance-weekly", "fleet:reports:finance-summary:v6:weekly:all::", lambda db: finance_summary_report(period="weekly", group_by="all", from_date=None, to_date=None, refresh=True, db=db)),
             ("finance-monthly", "fleet:reports:finance-summary:v6:monthly:all::", lambda db: finance_summary_report(period="monthly", group_by="all", from_date=None, to_date=None, refresh=True, db=db)),
             ("finance-yearly", "fleet:reports:finance-summary:v6:yearly:all::", lambda db: finance_summary_report(period="yearly", group_by="all", from_date=None, to_date=None, refresh=True, db=db)),
-            ("daily-profit", "fleet:reports:daily-profit:v27:today", lambda db: daily_profit_report(report_date=None, refresh=True, db=db, user=STORE_USER)),
+            ("daily-profit", "fleet:reports:daily-profit:v28:today", lambda db: daily_profit_report(report_date=None, refresh=True, db=db, user=STORE_USER)),
             ("income", "fleet:reports:income-statement:v2", lambda db: income_statement_report(refresh=True, db=db)),
             ("trips", "fleet:trips:list:v1:0:500", lambda db: list_trips(skip=0, limit=500, refresh=True, db=db)),
             ("vehicles", "fleet:vehicles:list:v1:0:500", lambda db: list_vehicles(skip=0, limit=500, refresh=True, db=db)),

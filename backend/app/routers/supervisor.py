@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import text, bindparam
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.report_dates import payment_lines_sql, revenue_day_sql
 from app.core.auth import require_user
 from app.core.database import AsyncSessionLocal, get_session, mark_database_unreachable
 from app.core.scope import names_match, plate_key
@@ -31,7 +32,7 @@ def assemble_report(rows, expenses, report_date, user):
             "cost": 0, "revenue": 0, "trips": [],
         })
         lines = expenses.get(row["id"])
-        source = "trip_expense_line"
+        source = "payment_request"
         if lines is None:
             source = "payment_request"
             lines = row.get("payment_request_lines") or []
@@ -49,7 +50,7 @@ def assemble_report(rows, expenses, report_date, user):
     return {
         "report_date": report_date.isoformat(), "source": "odoo", "saved": False,
         "synced_at": datetime.now(timezone.utc).isoformat(),
-        "date_basis": "Receivable created or updated on the selected day only.",
+        "date_basis": "Payments created and confirmed on the selected day; revenue created or updated on that day.",
         "vehicles": list(vehicles.values()),
         "cost": sum(v["cost"] for v in vehicles.values()),
         "revenue": sum(v["revenue"] for v in vehicles.values()),
@@ -63,75 +64,25 @@ async def daily_report(
 ):
     day = report_date or datetime.now(ZoneInfo("Africa/Addis_Ababa")).date()
     identity = hashlib.sha256(json.dumps([user.get("username"), user.get("role"), user.get("name")]).encode()).hexdigest()
-    key = f"fleet:supervisor:daily:v5:{identity}:{day}"
+    key = f"fleet:supervisor:daily:v6:{identity}:{day}"
     if not refresh:
         cached = cache_get(key)
         if cached is not None:
             return {**cached, "saved": True}
     try:
-        rows = await fetch_trip_rows(db, activity_date=day)
-        if user.get("role") == "supervisor":
-            rows = [r for r in rows if names_match(r.get("supervisor_name"), user.get("name") or user.get("username"))]
-        expenses = {}
-        if rows:
-            trip_ids = [r["id"] for r in rows]
-            # Supervisor: payment request = created AND confirmed on SAME report date
-            # Also include trip_expense_line for the same date
-            result = await db.execute(text("""
-                SELECT el.trip_id, et.name AS item, el.description, el.quantity, el.amount,
-                       COALESCE(el.total_expense, el.amount * COALESCE(el.quantity, 1), 0) AS total
-                FROM trip_expense_line el
-                LEFT JOIN trip_expense_type et ON et.id = el.expense_type_id
-                WHERE el.trip_id IN :ids
-                  AND (
-                    (el.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                    OR (el.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                  )
-                ORDER BY el.id
-            """).bindparams(bindparam("ids", expanding=True)), {"ids": trip_ids, "report_date": day})
-            for record in result.mappings():
-                line = dict(record)
-                expenses.setdefault(line.pop("trip_id"), []).append(line)
-
-            # Add payment requests: created AND confirmed/approved on SAME report date
-            result = await db.execute(text("""
-                SELECT pr.trip_id, pr.name AS item, '' AS description, 1 AS quantity,
-                       COALESCE(pr.amount_birr, pr.amount, 0) AS amount,
-                       COALESCE(pr.amount_birr, pr.amount, 0) AS total
-                FROM payment_request pr
-                WHERE pr.trip_id IN :ids
-                  AND COALESCE(pr.amount_birr, pr.amount, 0) <> 0
-                  AND (pr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                  AND (pr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                  AND (
-                    (pr.confirm_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                    OR (pr.approve_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                  )
-            """).bindparams(bindparam("ids", expanding=True)), {"ids": trip_ids, "report_date": day})
-            for record in result.mappings():
-                line = dict(record)
-                expenses.setdefault(line.pop("trip_id"), []).append(line)
-
-            # Add payment request lines: created AND confirmed/approved on SAME report date
-            result = await db.execute(text("""
-                SELECT pr.trip_id, btrim(COALESCE(prl.item, '') || ' ' || COALESCE(prl.description, '')) AS item,
-                       '' AS description, COALESCE(prl.quantity, 1) AS quantity,
-                       COALESCE(prl.amount, 0) AS amount,
-                       COALESCE(prl.total, prl.amount * COALESCE(prl.quantity, 1), 0) AS total
-                FROM payment_request pr
-                JOIN payment_request_line prl ON prl.payment_request_id = pr.id
-                WHERE pr.trip_id IN :ids
-                  AND COALESCE(prl.total, prl.amount * COALESCE(prl.quantity, 1), 0) <> 0
-                  AND (pr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                  AND (pr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                  AND (
-                    (pr.confirm_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                    OR (pr.approve_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                  )
-            """).bindparams(bindparam("ids", expanding=True)), {"ids": trip_ids, "report_date": day})
-            for record in result.mappings():
-                line = dict(record)
-                expenses.setdefault(line.pop("trip_id"), []).append(line)
+        lines = await operation_cost_lines(db, day)
+        revenues = await operation_revenue_lines(db, day)
+        ids = list({line["trip_id"] for line in lines + revenues})
+        rows = await fetch_trip_rows(db, trip_ids=ids) if ids else []
+        expenses = {row["id"]: [] for row in rows}
+        revenue_by_trip = {}
+        for line in lines:
+            expenses.setdefault(line["trip_id"], []).append({"item": line["label"], "total": line["amount"]})
+        for line in revenues:
+            revenue_by_trip[line["trip_id"]] = revenue_by_trip.get(line["trip_id"], 0) + float(line["amount"] or 0)
+        for row in rows:
+            row["total_revenue"] = revenue_by_trip.get(row["id"], 0)
+            row["unconfirmed_revenue"] = 0
         payload = assemble_report(rows, expenses, day, user)
         cache_set(key, payload)
         return payload
@@ -260,44 +211,13 @@ def route_assignment(location: str, state: str) -> str:
 
 def build_operation_report(vehicles, cost_lines, revenue_rows):
     """One row per assigned vehicle. Costs are split from that date's stored lines."""
-    request_trips = {
-        line.get("trip_id")
-        for line in cost_lines or []
-        if line.get("source") == "request" and line.get("trip_id")
-    }
-    erp_totals = {}
-    splits = {}
-    uncovered = {}
+    costs = {}
     for line in cost_lines or []:
         key = plate_key(line.get("plate") or line.get("plate_number"))
         if not key:
             continue
-        amount = float(line.get("amount") or 0)
-        if amount == 0:
-            continue
-        if line.get("source") == "request":
-            erp_totals[key] = erp_totals.get(key, 0.0) + amount
-            continue
-        # A same-day payment request already carries these lines. Do not add the expense copy too.
-        if line.get("source") == "expense" and line.get("trip_id") in request_trips:
-            continue
-        target = splits if line.get("source") == "line" or line.get("trip_id") in request_trips else uncovered
-        bucket = target.setdefault(key, {"fuel": 0.0, "per_diem": 0.0, "other": 0.0})
-        bucket[expense_bucket(line.get("label"))] += amount
-    costs = {}
-    for key in set(erp_totals) | set(splits) | set(uncovered):
-        bucket = dict(uncovered.get(key) or {"fuel": 0.0, "per_diem": 0.0, "other": 0.0})
-        if key in erp_totals:
-            split = splits.get(key) or {"fuel": 0.0, "per_diem": 0.0, "other": 0.0}
-            split_sum = split["fuel"] + split["per_diem"] + split["other"]
-            if split_sum:
-                split = dict(split)
-                split["other"] += erp_totals[key] - split_sum
-            else:
-                split = {"fuel": 0.0, "per_diem": 0.0, "other": erp_totals[key]}
-            for name in ("fuel", "per_diem", "other"):
-                bucket[name] += split[name]
-        costs[key] = bucket
+        bucket = costs.setdefault(key, {"fuel": 0.0, "per_diem": 0.0, "other": 0.0})
+        bucket[expense_bucket(line.get("label"))] += float(line.get("amount") or 0)
     revenue = {}
     notes_by_plate = {}
     fallback_cost = {}
@@ -317,7 +237,7 @@ def build_operation_report(vehicles, cost_lines, revenue_rows):
             fallback_cost[key] = fallback_cost.get(key, 0.0) + cost
     payments = {}
     for line in cost_lines or []:
-        if line.get("source") != "request":
+        if not line.get("request_name"):
             continue
         key = plate_key(line.get("plate") or line.get("plate_number"))
         if not key:
@@ -345,7 +265,7 @@ def build_operation_report(vehicles, cost_lines, revenue_rows):
         rows.append({
             "no": len(rows) + 1,
             "plate_number": plate,
-            "vehicle_type": "",
+            "vehicle_type": vehicle.get("vehicle_type") or "",
             "payment_requested": payment_requested,
             "driver_name": vehicle.get("driver_name") or "Unassigned",
             "route": route_assignment(vehicle.get("location_name"), vehicle.get("trip_state")),
@@ -403,55 +323,20 @@ async def assigned_vehicles(db: AsyncSession, name: str):
 
 
 async def operation_cost_lines(db: AsyncSession, report_date: date):
-    result = await db.execute(text("""
-        SELECT v.license_plate AS plate, t.id AS trip_id, 'expense' AS source,
-               btrim(COALESCE(et.name, '') || ' ' || COALESCE(el.description, '')) AS label,
-               COALESCE(el.total_expense, 0) AS amount,
-               NULL::text AS request_name
-        FROM trip_expense_line el
-        JOIN trip_trip t ON t.id = el.trip_id
+    result = await db.execute(text(f"""
+        SELECT v.license_plate AS plate, p.trip_id, 'line' AS source,
+               btrim(COALESCE(p.item, '') || ' ' || p.description) AS label,
+               p.total AS amount, p.request_name
+        FROM ({payment_lines_sql(supervisor=True)}) p
+        JOIN trip_trip t ON t.id = p.trip_id
         JOIN fleet_vehicle v ON v.id = t.vehicle_id
-        LEFT JOIN trip_expense_type et ON et.id = el.expense_type_id
-        WHERE (el.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-           OR (el.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-        UNION ALL
-        SELECT v.license_plate, pr.trip_id, 'request',
-               COALESCE(NULLIF(btrim(pr.name), ''), 'Request'),
-               COALESCE(pr.amount_birr, pr.amount, 0),
-               NULLIF(btrim(pr.name), '')
-        FROM payment_request pr
-        JOIN trip_trip t ON t.id = pr.trip_id
-        JOIN fleet_vehicle v ON v.id = t.vehicle_id
-        WHERE COALESCE(pr.amount_birr, pr.amount, 0) <> 0
-          AND (pr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-          AND (pr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-          AND (
-            (pr.confirm_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-            OR (pr.approve_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-          )
-        UNION ALL
-        SELECT v.license_plate, pr.trip_id, 'line',
-               btrim(COALESCE(prl.item, '') || ' ' || COALESCE(prl.description, '')),
-               COALESCE(prl.total, prl.amount * COALESCE(prl.quantity, 1), 0),
-               NULLIF(btrim(pr.name), '')
-        FROM payment_request pr
-        JOIN payment_request_line prl ON prl.payment_request_id = pr.id
-        JOIN trip_trip t ON t.id = pr.trip_id
-        JOIN fleet_vehicle v ON v.id = t.vehicle_id
-        WHERE COALESCE(prl.total, prl.amount * COALESCE(prl.quantity, 1), 0) <> 0
-          AND (pr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-          AND (pr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-          AND (
-            (pr.confirm_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-            OR (pr.approve_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-          )
     """), {"report_date": report_date})
     return [dict(row) for row in result.mappings().all()]
 
 
 async def operation_revenue_lines(db: AsyncSession, report_date: date):
-    """Daily revenue is only a receivable created that day. Do not show another day's amount."""
-    result = await db.execute(text("""
+    """Daily revenue uses the receivable creation or update date."""
+    result = await db.execute(text(f"""
         SELECT v.license_plate AS plate, t.id AS trip_id, 'receivable'::text AS source,
                COALESCE(rr.amount_due, 0) AS amount,
                COALESCE(
@@ -481,11 +366,7 @@ async def operation_revenue_lines(db: AsyncSession, report_date: date):
             ) line ON true
             WHERE COALESCE(rr.amount_due, 0) <> 0
               AND lower(COALESCE(rr.state, '')) = 'confirmed'
-              AND (
-                (rr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                OR (rr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                OR (rr.date_created AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-              )
+              AND {revenue_day_sql()}
             ORDER BY rr.trip_id,
                      COALESCE(line.revenue_line_id, -rr.id),
                      rr.write_date DESC NULLS LAST,
@@ -514,27 +395,15 @@ async def supervisor_daily_profit(
             raise HTTPException(status_code=400, detail="Choose a supervisor")
     else:
         raise HTTPException(status_code=403, detail="This daily report is for supervisors")
-    vehicles = await assigned_vehicles(db, name)
-    warning = None
-    profit_rows = []
-    report_day = report_date.isoformat() if report_date else None
-    try:
-        report = await daily_profit_report(report_date=report_date, refresh=refresh, db=db, user=user)
-        profit_rows = report.get("rows") or []
-        report_day = report.get("report_date") or report_day
-    except Exception:
-        warning = "Assigned vehicles are listed. Revenue and cost for this date are not available yet."
-    rows = daily_sheet_rows(vehicles, profit_rows)
-    payload = {
-        "report_date": report_day,
-        "rows": rows,
-        "totals": _daily_profit_totals(rows),
-        "scope": "assigned",
-        "supervisor_name": name,
-    }
-    if warning:
-        payload["warning"] = warning
-    return payload
+    report = await supervisor_operation_report(report_date=report_date, refresh=refresh, supervisor=supervisor, user=user)
+    rows = [{
+        "no": index + 1, "row_key": plate_key(row.get("plate_number")),
+        "plate_number": row.get("plate_number"), "driver_name": row.get("driver_name"),
+        "rent_amount": row.get("total_revenue", 0),
+        "daily_total_cost": row.get("total_expensive", 0),
+        "remarks": row.get("route", ""), "actual": None, "remark": "",
+    } for index, row in enumerate(report.get("rows") or [])]
+    return {**report, "rows": rows, "totals": _daily_profit_totals(rows)}
 
 
 SAVED_COPY_WARNING = "Showing the saved copy. The live database did not answer."
@@ -696,7 +565,7 @@ def operation_rows_from_saved(name, locations, type_by_plate, profit_rows, day_t
         rows.append({
             "no": len(rows) + 1,
             "plate_number": plate,
-            "vehicle_type": "",
+            "vehicle_type": type_by_plate.get(key, ""),
             "payment_requested": "",
             "driver_name": loc.get("driver_name") or "Unassigned",
             "route": route,
@@ -719,7 +588,7 @@ def operation_rows_from_saved(name, locations, type_by_plate, profit_rows, day_t
 
 def operation_cache_key(name: str, day: date) -> str:
     slug = "".join(ch.lower() if ch.isalnum() else "-" for ch in str(name or "")).strip("-") or "supervisor"
-    return f"fleet:reports:operation-report:v12:{slug}:{day.isoformat()}"
+    return f"fleet:reports:operation-report:v13:{slug}:{day.isoformat()}"
 
 
 def report_has_expense_split(report: dict) -> bool:
@@ -741,8 +610,6 @@ def cached_operation_report(name: str, day: date):
         return None
     if not names_match(cached.get("supervisor_name"), name):
         return None
-    if not report_has_expense_split(cached):
-        return None
     return {
         "report_date": day.isoformat(),
         "supervisor_name": name,
@@ -756,29 +623,7 @@ def cached_operation_report(name: str, day: date):
 
 
 def saved_operation_report(name: str, day: date):
-    cached = cached_operation_report(name, day)
-    profit_rows = _saved_profit_rows(day)
-    cached_money = float((cached or {}).get("totals", {}).get("revenue") or 0) + float((cached or {}).get("totals", {}).get("expensive") or 0)
-    profit_money = sum(float(row.get("rent_amount") or row.get("actual_daily_total_revenue") or 0) + float(row.get("daily_total_cost") or 0) for row in profit_rows)
-    if cached and (cached_money or not profit_money):
-        return cached
-    dashboard = cache_get_stale("fleet:dashboard:full:v7") or {}
-    locations = dashboard.get("vehicle_locations") or []
-    if not locations:
-        return None
-    built = operation_rows_from_saved(name, locations, _saved_type_by_plate(), _saved_profit_rows(day), _saved_day_trips(day), day)
-    if not built["rows"]:
-        return None
-    return {
-        "report_date": day.isoformat(),
-        "supervisor_name": name,
-        "rows": built["rows"],
-        "totals": built["totals"],
-        "revenue_note": built["revenue_note"],
-        "scope": "assigned",
-        "warning": SAVED_COPY_WARNING,
-        "saved_copy": True,
-    }
+    return cached_operation_report(name, day)
 
 
 def saved_daily_performance(name: str, day: date):
@@ -838,31 +683,21 @@ async def supervisor_operation_report(
     name = _report_supervisor_name(user, supervisor)
     day = report_date or datetime.now(ZoneInfo("Africa/Addis_Ababa")).date()
     saved = saved_operation_report(name, day)
-    if not refresh or not database_reachable():
+    if not refresh:
+        fresh = cache_get(operation_cache_key(name, day))
+        if fresh is not None:
+            return fresh
+    if not database_reachable():
         if saved:
             return saved
-        if not database_reachable():
-            raise HTTPException(status_code=503, detail=SAVED_COPY_WARNING)
+        raise HTTPException(status_code=503, detail=SAVED_COPY_WARNING)
     try:
         async with asyncio.timeout(8):
             async with AsyncSessionLocal() as db:
                 vehicles = await assigned_vehicles(db, name)
                 warning = None
-                lines = []
-                revenue_lines = []
-                try:
-                    lines = await operation_cost_lines(db, day)
-                    cache_set(
-                        operation_cost_split_key(day),
-                        {"report_date": day.isoformat(), "plates": cost_split_from_lines(lines)},
-                        ttl_seconds=36 * 60 * 60,
-                    )
-                except Exception:
-                    warning = "Expense split is not available yet. Totals use the stored daily cost."
-                try:
-                    revenue_lines = await operation_revenue_lines(db, day)
-                except Exception:
-                    warning = warning or "Revenue for this date is not available yet."
+                lines = await operation_cost_lines(db, day)
+                revenue_lines = await operation_revenue_lines(db, day)
                 built = build_operation_report(vehicles, lines, revenue_lines)
                 payload = {
                     "report_date": day.isoformat(),
@@ -876,7 +711,7 @@ async def supervisor_operation_report(
                     payload["warning"] = warning
                 elif not built["rows"] and saved:
                     return saved
-                cache_set(operation_cache_key(name, day), payload, ttl_seconds=36 * 60 * 60)
+                cache_set(operation_cache_key(name, day), payload, ttl_seconds=60)
                 return payload
     except Exception:
         mark_database_unreachable()
@@ -928,11 +763,18 @@ async def supervisor_performance(
     else:
         raise HTTPException(status_code=403, detail="Performance is for supervisors and managers")
     day = anchor or datetime.now(ZoneInfo("Africa/Addis_Ababa")).date()
-    if period == "daily" and not database_reachable():
-        saved = saved_daily_performance(name, day)
-        if saved:
-            return saved
-        raise HTTPException(status_code=503, detail=SAVED_COPY_WARNING)
+    if period == "daily":
+        report = await supervisor_operation_report(report_date=day, refresh=False, supervisor=supervisor, user=user)
+        rows = []
+        for row in report.get("rows") or []:
+            revenue = float(row.get("total_revenue") or 0)
+            cost = float(row.get("total_expensive") or 0)
+            amounts = {"revenue": revenue, "cost": cost, "profit": revenue - cost}
+            rows.append({"plate": row.get("plate_number"), "driver": row.get("driver_name"), "buckets": [amounts], **amounts})
+        return {**report, "period": period, "anchor": day.isoformat(), "from": day.isoformat(), "to": day.isoformat(),
+                "columns": [{"key": day.isoformat(), "label": day.isoformat()}], "rows": rows,
+                "totals": {"revenue": sum(r["revenue"] for r in rows), "cost": sum(r["cost"] for r in rows),
+                           "profit": sum(r["profit"] for r in rows), "vehicles": len(rows)}}
     start, end, columns = _period_window(period, day)
     vehicles = (await db.execute(text("""
         SELECT v.license_plate, COALESCE(driver.name, '') AS driver_name
@@ -951,73 +793,54 @@ async def supervisor_performance(
           AND COALESCE(v.active, true) = true
         ORDER BY driver.name NULLS LAST, v.license_plate
     """), {"name": name})).mappings().all()
-    if period == "daily":
-        trips = (await db.execute(text("""
-            SELECT
-                v.license_plate,
-                :start AS trip_day,
-                CASE WHEN EXISTS (
-                    SELECT 1 FROM trip_receivable rr
-                    WHERE rr.trip_id = t.id AND COALESCE(rr.amount_due, 0) <> 0
-                      AND ((rr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start OR (rr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start OR (rr.date_created AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start)
-                ) THEN COALESCE((SELECT SUM(amount_due) FROM (SELECT DISTINCT ON (COALESCE(line.revenue_line_id, -rr.id)) rr.amount_due FROM trip_receivable rr LEFT JOIN LATERAL (SELECT rrl.trip_revenue_line_id AS revenue_line_id FROM trip_receivable_line rrl WHERE rrl.receivable_id = rr.id AND rrl.trip_revenue_line_id IS NOT NULL ORDER BY rrl.id LIMIT 1) line ON true WHERE rr.trip_id = t.id AND COALESCE(rr.amount_due, 0) <> 0 AND lower(COALESCE(rr.state, '')) = 'confirmed' AND ((rr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start OR (rr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start OR (rr.date_created AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start) ORDER BY COALESCE(line.revenue_line_id, -rr.id), rr.write_date DESC NULLS LAST, rr.id DESC) once_per_line), 0)
-                ELSE 0
-                END AS revenue,
-                COALESCE((SELECT SUM(COALESCE(pr.amount_birr, pr.amount, 0)) FROM payment_request pr WHERE pr.trip_id = t.id AND COALESCE(pr.amount_birr, pr.amount, 0) <> 0 AND ((pr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start OR (pr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start)), 0) + COALESCE((SELECT SUM(COALESCE(el.total_expense, 0)) FROM trip_expense_line el WHERE el.trip_id = t.id AND ((el.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start OR (el.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start) AND NOT EXISTS (SELECT 1 FROM payment_request pr WHERE pr.trip_id = el.trip_id AND COALESCE(pr.amount_birr, pr.amount, 0) <> 0 AND ((pr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start OR (pr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start))), 0) AS cost
-            FROM trip_trip t
+    trips = (await db.execute(text("""
+        WITH touched AS (
+            SELECT v.license_plate,
+                   CASE
+                     WHEN (lrl.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
+                       THEN (lrl.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date
+                     WHEN (lrl.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
+                       THEN (lrl.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date
+                     WHEN (rl.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
+                       THEN (rl.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date
+                     ELSE (rl.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date
+                   END AS trip_day,
+                   COALESCE(lrl.total, rl.total_revenue, rl.amount * COALESCE(rl.quantity, 1), 0) AS revenue,
+                   0::float AS cost
+            FROM trip_revenue_line rl
+            JOIN trip_trip t ON t.id = rl.trip_id
             JOIN fleet_vehicle v ON v.id = t.vehicle_id
-            WHERE EXISTS (SELECT 1 FROM trip_revenue_line rl LEFT JOIN LATERAL (SELECT rrl.create_date, rrl.write_date FROM trip_receivable_line rrl WHERE rrl.trip_revenue_line_id = rl.id ORDER BY rrl.write_date DESC NULLS LAST, rrl.id DESC LIMIT 1) lrl ON true WHERE rl.trip_id = t.id AND ((rl.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start OR (rl.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start OR (lrl.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start OR (lrl.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start))
-               OR EXISTS (SELECT 1 FROM trip_expense_line el WHERE el.trip_id = t.id AND ((el.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start OR (el.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :start))
-        """), {"start": start})).mappings().all()
-    else:
-        trips = (await db.execute(text("""
-            WITH touched AS (
-                SELECT v.license_plate,
-                       CASE
-                         WHEN (lrl.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
-                           THEN (lrl.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date
-                         WHEN (lrl.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
-                           THEN (lrl.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date
-                         WHEN (rl.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
-                           THEN (rl.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date
-                         ELSE (rl.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date
-                       END AS trip_day,
-                       COALESCE(lrl.total, rl.total_revenue, rl.amount * COALESCE(rl.quantity, 1), 0) AS revenue,
-                       0::float AS cost
-                FROM trip_revenue_line rl
-                JOIN trip_trip t ON t.id = rl.trip_id
-                JOIN fleet_vehicle v ON v.id = t.vehicle_id
-                LEFT JOIN LATERAL (
-                    SELECT rrl.total, rrl.create_date, rrl.write_date
-                    FROM trip_receivable_line rrl
-                    WHERE rrl.trip_revenue_line_id = rl.id
-                    ORDER BY rrl.write_date DESC NULLS LAST, rrl.id DESC
-                    LIMIT 1
-                ) lrl ON true
-                WHERE (rl.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
-                   OR (rl.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
-                   OR (lrl.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
-                   OR (lrl.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
-                UNION ALL
-                SELECT v.license_plate,
-                       CASE
-                         WHEN (el.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
-                           THEN (el.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date
-                         ELSE (el.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date
-                       END,
-                       0::float,
-                       COALESCE(el.total_expense, el.amount * COALESCE(el.quantity, 1), 0)
-                FROM trip_expense_line el
-                JOIN trip_trip t ON t.id = el.trip_id
-                JOIN fleet_vehicle v ON v.id = t.vehicle_id
-                WHERE (el.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
-                   OR (el.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
-            )
-            SELECT license_plate, trip_day, SUM(revenue) AS revenue, SUM(cost) AS cost
-            FROM touched
-            WHERE trip_day BETWEEN :start AND :end
-            GROUP BY license_plate, trip_day
-        """), {"start": start, "end": end})).mappings().all()
+            LEFT JOIN LATERAL (
+                SELECT rrl.total, rrl.create_date, rrl.write_date
+                FROM trip_receivable_line rrl
+                WHERE rrl.trip_revenue_line_id = rl.id
+                ORDER BY rrl.write_date DESC NULLS LAST, rrl.id DESC
+                LIMIT 1
+            ) lrl ON true
+            WHERE (rl.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
+               OR (rl.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
+               OR (lrl.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
+               OR (lrl.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
+            UNION ALL
+            SELECT v.license_plate,
+                   CASE
+                     WHEN (el.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
+                       THEN (el.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date
+                     ELSE (el.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date
+                   END,
+                   0::float,
+                   COALESCE(el.total_expense, el.amount * COALESCE(el.quantity, 1), 0)
+            FROM trip_expense_line el
+            JOIN trip_trip t ON t.id = el.trip_id
+            JOIN fleet_vehicle v ON v.id = t.vehicle_id
+            WHERE (el.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
+               OR (el.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date BETWEEN :start AND :end
+        )
+        SELECT license_plate, trip_day, SUM(revenue) AS revenue, SUM(cost) AS cost
+        FROM touched
+        WHERE trip_day BETWEEN :start AND :end
+        GROUP BY license_plate, trip_day
+    """), {"start": start, "end": end})).mappings().all()
     by_plate = {}
     for vehicle in vehicles:
         key = plate_key(vehicle["license_plate"])

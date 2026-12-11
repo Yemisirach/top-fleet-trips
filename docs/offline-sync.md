@@ -88,3 +88,14 @@ retained separately. Empty Actual restores Odoo revenue; zero is a real override
 Remarks appear in weekly and yearly views and exports. Overrides match date and
 trip, never another trip on the same plate. Payment driver totals sum the displayed
 request lines under the current filters; item numbering remains sequential.
+
+
+## Daily report rules and recovery (December 2026)
+
+Payment creation dates are evaluated in Africa/Addis_Ababa time. Supervisor daily reports require creation and confirmation on the selected date. Manager reports require creation on the selected date and a non-null approval date; approval may happen later. A request contributes its lines, or its header amount if it has no lines, never both. Trip expense copies are not added to payment requests.
+
+Confirmed receivable revenue uses its own creation or update date, not the trip date or the business date field. Supervisor daily, operation, and daily performance views share the same sources. Expired daily caches attempt Odoo again after 60 seconds. Only a complete successful report replaces the saved copy; unavailable data without a saved report returns HTTP 503. Old cache versions use different report rules and are not imported into these daily reports. The first successful sync is required after this upgrade.
+
+Redis connections and commands have one-second timeouts. Browser background setup does not wait indefinitely for service-worker activation, and saved server reports do not advance the browser's last-successful-sync timestamp.
+
+Live verification on December 11 was blocked: the requested 100.79.77.59 PostgreSQL server rejected testbed_user/TOP_2019 through pg_hba.conf; the locally configured 100.121.12.65 timed out. A database administrator must allow the application host using the intended PostgreSQL authentication and encryption configuration before deployment can be verified. No database configuration or business records were changed by these checks.

@@ -705,7 +705,7 @@ export default function ReportsPage() {
       } else if (t === "daily-profit") {
         const day = dailyDate || addisTodayKey();
         const editGen = dailyEditGen.current;
-        const data = await fetchCachedJson<DailyProfit>(`${API_BASE}/reports/daily-profit?report_date=${day}`, undefined, { ttlMs: 0, cacheKey: `reports:daily-profit-v27:${day}`, forceRefresh: true, ignoreSaved: true, timeoutMs: 25_000 });
+        const data = await fetchCachedJson<DailyProfit>(`${API_BASE}/reports/daily-profit?report_date=${day}`, undefined, { ttlMs: 0, cacheKey: `reports:daily-profit-v28:${day}`, forceRefresh: true, ignoreSaved: true, timeoutMs: 25_000 });
         if (String(data.report_date || "").slice(0, 10) !== day) return;
         if (dailyEditLock.current || editGen !== dailyEditGen.current) return;
         setDailyProfit(data);
@@ -736,7 +736,7 @@ export default function ReportsPage() {
         // Also preload daily profit for the spreadsheet button
         if (!dailyProfit) {
             const day = dailyDate || addisTodayKey();
-            const dp = await fetchCachedJson<DailyProfit>(`${API_BASE}/reports/daily-profit?report_date=${day}&refresh=true`, undefined, { ttlMs: 60_000, cacheKey: `reports:daily-profit-v27:${day}`, revalidate: true });
+            const dp = await fetchCachedJson<DailyProfit>(`${API_BASE}/reports/daily-profit?report_date=${day}&refresh=true`, undefined, { ttlMs: 60_000, cacheKey: `reports:daily-profit-v28:${day}`, revalidate: true });
             if (String(dp.report_date || "").slice(0, 10) === day) setDailyProfit(dp);
         }
       }

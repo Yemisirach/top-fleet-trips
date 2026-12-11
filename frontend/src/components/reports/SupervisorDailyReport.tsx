@@ -43,7 +43,7 @@ const CONTACT = "/brand/top-contact.png";
 const FOOTER = "/brand/top-footer.png";
 
 export function operationReportCacheKey(supervisor: string | undefined, date: string) {
-  return `supervisor:operation-report:v11:${supervisor || "self"}:${date}`;
+  return `supervisor:operation-report:v13:${supervisor || "self"}:${date}`;
 }
 
 export function operationReportHasSplit(report: OperationReport) {

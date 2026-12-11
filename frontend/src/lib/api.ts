@@ -59,7 +59,7 @@ const CORE_SYNCS: SyncTarget[] = [
   { url: "/api/reports/current-location", cacheKey: "reports:current-location-supervised-v2", ttlMs: 60_000 },
   { url: "/api/reports/current-location-summary", cacheKey: "reports:current-location-summary-supervised-v5", ttlMs: 60_000 },
   { url: "/api/reports/current-location-summary", cacheKey: "reports:current-location-summary-supervised-v2", ttlMs: 60_000 },
-  { url: "/api/reports/daily-profit", cacheKey: "reports:daily-profit-v27:latest", ttlMs: 60_000 },
+  { url: "/api/reports/daily-profit", cacheKey: "reports:daily-profit-v28:latest", ttlMs: 60_000 },
   { url: "/api/reports/daily-profit", cacheKey: "reports:daily-profit:latest", ttlMs: 60_000 },
   { url: "/api/reports/income-statement", cacheKey: "reports:income-statement", ttlMs: 60_000 },
   { url: "/api/reports/finance-cards", cacheKey: "reports:finance-cards", ttlMs: 60_000 },
@@ -359,7 +359,7 @@ export async function armDeviceIndexedDbSync(): Promise<void> {
   const plan = fleetSyncPlan();
   if (!plan || typeof navigator === "undefined" || !navigator.serviceWorker) return;
   try { await idbPut("__fleet_sync_plan", plan); } catch { /* The worker can still use the posted plan. */ }
-  const registration = await navigator.serviceWorker.ready.catch(() => undefined);
+  const registration = await navigator.serviceWorker.getRegistration().catch(() => undefined);
   const extra = registration as (ServiceWorkerRegistration & {
     sync?: { register: (tag: string) => Promise<void> };
     periodicSync?: { register: (tag: string, options: { minInterval: number }) => Promise<void> };
@@ -535,7 +535,8 @@ export async function fetchCachedJson<T = unknown>(
     if (fromSavedCopy) throw new Error("Legacy shared cache ignored; use this account’s saved copy.");
     const data = await res.json() as T;
     if (fleetCacheScope() !== scope) throw Object.assign(new Error("Account changed"), { accessDenied: true });
-    if (!fromSavedCopy) markLastSync();
+    const savedReport = data && typeof data === "object" && ("saved_copy" in data || "saved" in data || "_warning" in data || "warning" in data);
+    if (!fromSavedCopy && !savedReport) markLastSync();
     if (canUseCache && !fromSavedCopy) {
       writeCachedJson(cacheKey, data, ttlMs);
       publishCache(cacheKey, data);

@@ -38,7 +38,7 @@ test('minute refresh publishes on the open reports page and deduplicates aliases
     ? { synced_at: '2026-11-23T08:00:00Z' } : { version: 2 })) });
   await Promise.all([a.api.refreshLocalFleetDb(), a.api.refreshLocalFleetDb()]);
   assert.equal(a.calls.filter(c => c.url === '/api/reports/payment-requests').length, 1);
-  assert.ok(a.events.some(e => e.cacheKey === 'reports:payment-requests:odoo-db-v6-trip' && e.data.version === 2));
+  assert.ok(a.events.some(e => e.cacheKey === 'reports:payment-requests:odoo-db-v7-approve' && e.data.version === 2));
   assert.equal(a.api.readLastSync(), '2026-11-23T08:00:00Z');
 });
 
@@ -67,10 +67,10 @@ test('network failure preserves cached data and confirmed sync time', async () =
 });
 
 test('service-worker fallback does not overwrite newer local copies or sync time', async () => {
-  const a = app({ rows: [{ key: 'reports:payment-requests:odoo-db-v6-trip', data: { version: 2 } }],
+  const a = app({ rows: [{ key: 'reports:payment-requests:odoo-db-v7-approve', data: { version: 2 } }],
     fetcher: async () => new Response('{"version":1,"synced_at":"wrong"}', { headers: { 'X-Fleet-Cached': '1' } }) });
   await a.api.refreshLocalFleetDb();
-  assert.equal(a.api.readCachedJson('reports:payment-requests:odoo-db-v6-trip').version, 2);
+  assert.equal(a.api.readCachedJson('reports:payment-requests:odoo-db-v7-approve').version, 2);
   assert.equal(a.api.readLastSync(), null);
 });
 
@@ -80,7 +80,8 @@ test('filtered reports refresh their server cache and force refresh uses support
     { cacheKey: 'dated-report', forceRefresh: true });
   assert.equal(a.calls[0].url, '/api/reports/daily-profit?report_date=2026-11-22&refresh=true');
   await a.api.refreshLocalFleetDb();
-  assert.equal(a.calls.filter(c => c.url === a.calls[0].url).length, 2);
+  assert.equal(a.calls.filter(c => c.url === a.calls[0].url).length, 1);
+  assert.ok(a.calls.some(c => c.url === '/api/reports/daily-profit?report_date=2026-11-22'));
 });
 
 test('offline sync makes no requests and retains saved data', async () => {
@@ -148,4 +149,11 @@ test('service worker keeps API query parameters distinct and falls back on serve
   const missing = await context.worker.fromCache('api', new Request('https://fleet.test/api/report?period=monthly'));
   assert.equal(missing, undefined);
   assert.ok(matches.every(url => url.includes('?period=')));
+});
+
+test('server stale report does not claim a new successful sync', async () => {
+  const a = app({ fetcher: async () => new Response(JSON.stringify({ saved_copy: true, rows: [1] })) });
+  a.window.localStorage.setItem('user-test:fleet-last-sync', 'previous');
+  await a.api.fetchCachedJson('/api/supervisor/operation-report', undefined, { forceRefresh: true });
+  assert.equal(a.api.readLastSync(), 'previous');
 });

@@ -326,9 +326,15 @@ async def fetch_trip_rows(
     to_date: Optional[date] = None,
     limit: Optional[int] = None,
     activity_date: Optional[date] = None,
+    trip_ids: Optional[list[int]] = None,
 ) -> list[dict]:
     conditions: list[str] = []
     params: dict[str, Any] = {}
+    if trip_ids is not None:
+        if not trip_ids:
+            return []
+        conditions.append("t.id = ANY(:trip_ids)")
+        params["trip_ids"] = trip_ids
     if activity_date:
         conditions.append("""EXISTS (
             SELECT 1 FROM trip_receivable rr

@@ -14,7 +14,7 @@ SUPERVISOR = {"username": "alice", "name": "Alice", "role": "supervisor"}
 class AccessTests(TestCase):
     def test_supervisor_policy_blocks_unscoped_and_financial_routes(self):
         for route in ["/api/trips", "/api/vehicles", "/api/journeys", "/api/dashboard/snapshot",
-                      "/api/dashboard/vehicles", "/api/reports/payment-requests", "/api/reports/finance-cards",
+                      "/api/dashboard/vehicles", "/api/reports/finance-cards",
                       "/api/vehicles/supervisors", "/api/integrations/odoo/schema"]:
             self.assertTrue(_supervisor_blocked(route), route)
         for route in ["/api/supervisor/daily-report", "/api/supervisor/performance", "/api/supervisor/daily-profit", "/api/supervisor/operation-report", "/api/dashboard/full", "/api/dashboard/vehicle-history/123"]:
@@ -23,7 +23,7 @@ class AccessTests(TestCase):
     def test_http_denies_supervisor_direct_access(self):
         with patch("app.main.user_from_request", return_value=SUPERVISOR):
             client = TestClient(app)
-            for route in ["/api/trips", "/api/vehicles", "/api/reports/payment-requests", "/api/dashboard/snapshot"]:
+            for route in ["/api/trips", "/api/vehicles", "/api/dashboard/snapshot"]:
                 self.assertEqual(client.get(route).status_code, 403)
             self.assertEqual(client.post("/api/vehicles/supervisors", json=[]).status_code, 403)
 
@@ -76,15 +76,13 @@ class AccessTests(TestCase):
             {"license_plate": "3-16658/34008", "driver_name": "Abdurazaq Dawud", "vehicle_type": "Truck Trailer", "location_name": "", "trip_state": "dispatched"},
         ]
         lines = [
-            {"plate": "3-A43783/39875", "trip_id": 8, "source": "expense", "label": "Fuel", "amount": 203919.8},
-            {"plate": "3-A43783/39875", "trip_id": 8, "source": "expense", "label": "Per Diem", "amount": 35000},
-            {"plate": "3-A43783/39875", "trip_id": 8, "source": "expense", "label": "Mobile Top-up", "amount": 24150},
-            {"plate": "3-A43783/39875", "trip_id": 8, "source": "request", "label": "Fuel", "amount": 999},
-            {"plate": "9-99999", "trip_id": 1, "source": "expense", "label": "Fuel", "amount": 5000},
+            {"plate": "3-A43783/39875", "trip_id": 8, "source": "line", "label": "Fuel", "amount": 203919.8},
+            {"plate": "3-A43783/39875", "trip_id": 8, "source": "line", "label": "Per Diem", "amount": 35000},
+            {"plate": "3-A43783/39875", "trip_id": 8, "source": "line", "label": "Mobile Top-up", "amount": 24150},
+            {"plate": "9-99999", "trip_id": 1, "source": "line", "label": "Fuel", "amount": 5000},
         ]
         revenue = [
             {"plate": "3-A43783/39875", "trip_id": 8, "source": "revenue_line", "amount": 12000, "note": "Car rental at Factory"},
-            {"plate": "3-A43783/39875", "trip_id": 8, "source": "receivable", "amount": 440000, "note": "Old contract"},
             {"plate": "3-16658/34008", "trip_id": 9, "source": "receivable", "amount": 5000, "note": ""},
             {"plate": "9-99999", "trip_id": 1, "source": "revenue_line", "amount": 9000, "note": "Other day"},
         ]
@@ -138,7 +136,7 @@ class AccessTests(TestCase):
 class ReportFailureTests(IsolatedAsyncioTestCase):
     async def test_db_failure_without_saved_data_is_unavailable_not_zero(self):
         from fastapi import HTTPException
-        with patch("app.routers.supervisor.fetch_trip_rows", AsyncMock(side_effect=RuntimeError("offline"))), \
+        with patch("app.routers.supervisor.operation_cost_lines", AsyncMock(side_effect=RuntimeError("offline"))), \
              patch("app.routers.supervisor.cache_get_stale", return_value=None):
             with self.assertRaises(HTTPException) as error:
                 await daily_report(date(2026, 11, 24), True, None, SUPERVISOR)
@@ -146,7 +144,7 @@ class ReportFailureTests(IsolatedAsyncioTestCase):
 
     async def test_saved_report_keeps_original_sync_timestamp(self):
         saved = {"synced_at": "previous", "cost": 123, "vehicles": []}
-        with patch("app.routers.supervisor.fetch_trip_rows", AsyncMock(side_effect=RuntimeError("offline"))), \
+        with patch("app.routers.supervisor.operation_cost_lines", AsyncMock(side_effect=RuntimeError("offline"))), \
              patch("app.routers.supervisor.cache_get_stale", return_value=saved):
             report = await daily_report(date(2026, 11, 24), True, None, SUPERVISOR)
         self.assertEqual(report["synced_at"], "previous")

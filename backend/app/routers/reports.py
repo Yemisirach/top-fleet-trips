@@ -1,3 +1,4 @@
+from app.services.report_dates import payment_lines_sql, revenue_day_sql
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 import asyncio
@@ -1493,104 +1494,28 @@ async def daily_profit_report(
     db: AsyncSession = Depends(get_session),
     user: dict = Depends(require_user),
 ) -> dict:
+    if (user or {}).get("role") == "supervisor":
+        from app.routers.supervisor import supervisor_daily_profit
+        return await supervisor_daily_profit(report_date=report_date, refresh=refresh, supervisor=None, db=db, user=user)
     addis_today = datetime.now(ZoneInfo("Africa/Addis_Ababa")).date()
     if report_date is None:
         report_date = addis_today
     requested = report_date.isoformat()
-    cache_key = f"fleet:reports:daily-profit:v27:{requested}"
-    today_key = "fleet:reports:daily-profit:v27:today"
+    cache_key = f"fleet:reports:daily-profit:v28:{requested}"
+    today_key = "fleet:reports:daily-profit:v28:today"
     if not refresh:
         cached = cache_get(cache_key)
         if cached is None and report_date == addis_today:
             cached = cache_get(today_key)
-        if cached is None:
-            cached = cache_get_stale(cache_key) or (cache_get_stale(today_key) if report_date == addis_today else None)
-        if cached is not None:
+        if cached is not None and str(cached.get("report_date")) == requested:
             scoped = _scope_daily_payload(cached, user or {})
             if isinstance(scoped, dict) and isinstance(scoped.get("rows"), list):
                 scoped["totals"] = _daily_profit_totals(scoped["rows"])
             return scoped
 
     try:
-        rows_result = await db.execute(text("""
-        WITH vehicle_latest_trip AS (
-            SELECT DISTINCT ON (vehicle_id)
-                vehicle_id,
-                id AS trip_id
-            FROM trip_trip
-            WHERE vehicle_id IS NOT NULL
-            ORDER BY vehicle_id, COALESCE(departure_date, create_date::date) DESC NULLS LAST, id DESC
-        ),
-        vehicle_latest_recv AS (
-            SELECT DISTINCT ON (tt.vehicle_id)
-                tt.vehicle_id,
-                rr.id AS receivable_id,
-                rr.name AS receivable_name,
-                rr.trip_id AS source_trip_id,
-                rr.amount_due,
-                rr.state,
-                rr.customer_name,
-                tt.name AS source_trip_name,
-                COALESCE(tt.departure_date, tt.create_date)::date AS source_day
-            FROM trip_receivable rr
-            JOIN trip_trip tt ON tt.id = rr.trip_id
-            WHERE COALESCE(rr.amount_due, 0) <> 0
-            ORDER BY tt.vehicle_id, rr.date_created DESC NULLS LAST, rr.write_date DESC NULLS LAST, rr.id DESC
-        ),
-        moved_recv AS (
-            SELECT
-                lr.receivable_id,
-                lr.receivable_name,
-                lr.source_trip_id,
-                lt.trip_id AS target_trip_id,
-                lr.amount_due,
-                lr.state,
-                lr.customer_name,
-                lr.source_trip_name,
-                lr.source_day
-            FROM vehicle_latest_recv lr
-            JOIN vehicle_latest_trip lt ON lt.vehicle_id = lr.vehicle_id
-            WHERE false
-              AND lt.trip_id <> lr.source_trip_id
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM trip_receivable own
-                  WHERE own.trip_id = lt.trip_id
-                    AND COALESCE(own.amount_due, 0) <> 0
-              )
-        ),
-        attributed_receivable AS (
-            SELECT
-                rr.trip_id,
-                rr.amount_due,
-                rr.state,
-                rr.customer_name,
-                false AS moved
-            FROM trip_receivable rr
-            WHERE NOT EXISTS (
-                SELECT 1 FROM moved_recv m WHERE m.receivable_id = rr.id
-            )
-            UNION ALL
-            SELECT
-                m.target_trip_id,
-                m.amount_due,
-                m.state,
-                m.customer_name,
-                true AS moved
-            FROM moved_recv m
-        ),
-        latest_recv_line AS (
-            SELECT DISTINCT ON (rrl.trip_revenue_line_id)
-                rrl.trip_revenue_line_id,
-                rrl.total,
-                rrl.description,
-                rrl.create_date,
-                rrl.write_date
-            FROM trip_receivable_line rrl
-            WHERE rrl.trip_revenue_line_id IS NOT NULL
-            ORDER BY rrl.trip_revenue_line_id, rrl.write_date DESC NULLS LAST, rrl.id DESC
-        ),
-        day_receivable AS (
+        rows_result = await db.execute(text(f"""
+        WITH day_receivable AS (
             SELECT trip_id, COALESCE(SUM(amount_due), 0) AS amount
             FROM (
                 SELECT DISTINCT ON (rr.trip_id, COALESCE(line.revenue_line_id, -rr.id))
@@ -1607,11 +1532,7 @@ async def daily_profit_report(
                 ) line ON true
                 WHERE COALESCE(rr.amount_due, 0) <> 0
                   AND lower(COALESCE(rr.state, '')) = 'confirmed'
-                  AND (
-                    (rr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                    OR (rr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                    OR (rr.date_created AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                  )
+                  AND {revenue_day_sql()}
                 ORDER BY rr.trip_id,
                          COALESCE(line.revenue_line_id, -rr.id),
                          rr.write_date DESC NULLS LAST,
@@ -1619,62 +1540,14 @@ async def daily_profit_report(
             ) once_per_line
             GROUP BY trip_id
         ),
-        day_revenue_line AS (
-            SELECT DISTINCT ON (rl.trip_id)
-                rl.trip_id,
-                COALESCE(lrl.total, rl.total_revenue, 0) AS amount
-            FROM trip_revenue_line rl
-            JOIN trip_trip t ON t.id = rl.trip_id
-            LEFT JOIN latest_recv_line lrl ON lrl.trip_revenue_line_id = rl.id
-            WHERE false
-            ORDER BY rl.trip_id, COALESCE(lrl.write_date, rl.write_date) DESC NULLS LAST, rl.id DESC
-        ),
         revenue AS (
-            SELECT
-                touched.trip_id,
-                COALESCE(SUM(touched.amount), 0) AS amount,
-                0::numeric AS unconfirmed_amount,
-                NULL::text AS customer_name,
-                false AS revenue_moved
-            FROM (
-                SELECT trip_id, amount FROM day_receivable
-                UNION ALL
-                SELECT trip_id, amount FROM day_revenue_line
-            ) touched
-            GROUP BY touched.trip_id
-        ),
-        expense_requests AS (
-            SELECT
-                pr.trip_id,
-                COALESCE(SUM(COALESCE(prl.total, prl.amount * COALESCE(prl.quantity, 1), pr.amount_birr, pr.amount, 0)), 0) AS amount
-            FROM payment_request pr
-            LEFT JOIN payment_request_line prl ON prl.payment_request_id = pr.id
-            WHERE COALESCE(pr.is_trip_payment, false) = true
-            GROUP BY pr.trip_id
+            SELECT trip_id, amount, 0::numeric AS unconfirmed_amount,
+                   NULL::text AS customer_name, false AS revenue_moved
+            FROM day_receivable
         ),
         expenses AS (
-            SELECT trip_id, COALESCE(SUM(amount), 0) AS amount
-            FROM (
-                SELECT pr.trip_id, COALESCE(pr.amount_birr, pr.amount, 0) AS amount
-                FROM payment_request pr
-                WHERE COALESCE(pr.amount_birr, pr.amount, 0) <> 0
-                  AND (pr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                  AND pr.approve_date IS NOT NULL
-                UNION ALL
-                SELECT el.trip_id, COALESCE(el.total_expense, 0)
-                FROM trip_expense_line el
-                WHERE (
-                    (el.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                    OR (el.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                  )
-                  AND NOT EXISTS (
-                    SELECT 1 FROM payment_request pr
-                    WHERE pr.trip_id = el.trip_id
-                      AND COALESCE(pr.amount_birr, pr.amount, 0) <> 0
-                      AND (pr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                      AND pr.approve_date IS NOT NULL
-                  )
-            ) erp_cost
+            SELECT trip_id, SUM(total) AS amount
+            FROM ({payment_lines_sql()}) eligible_payments
             GROUP BY trip_id
         ),
         revenue_notes AS (
@@ -1685,11 +1558,7 @@ async def daily_profit_report(
             LEFT JOIN trip_revenue_line rl ON rl.id = rrl.trip_revenue_line_id
             WHERE lower(COALESCE(rr.state, '')) = 'confirmed'
               AND COALESCE(rr.amount_due, 0) <> 0
-              AND (
-                (rr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                OR (rr.write_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-                OR (rr.date_created AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date = :report_date
-              )
+              AND {revenue_day_sql()}
             GROUP BY rr.trip_id
         ),
         trip_rows AS (
@@ -1723,99 +1592,16 @@ async def daily_profit_report(
             LEFT JOIN revenue_notes notes ON notes.trip_id = t.id
             WHERE COALESCE(r.amount, 0) <> 0 OR COALESCE(e.amount, 0) <> 0
         ),
-        created_requests AS (
-            SELECT
-                pr.id AS payment_request_id,
-                pr.name AS payment_request_name,
-                pr.trip_id,
-                pr.requester_id,
-                (pr.create_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Addis_Ababa')::date AS request_day,
-                COALESCE(SUM(COALESCE(prl.total, prl.amount * COALESCE(prl.quantity, 1), pr.amount_birr, pr.amount, 0)), 0) AS amount,
-                string_agg(DISTINCT NULLIF(COALESCE(prl.description, prl.item, ''), ''), ' · ') AS line_note
-            FROM payment_request pr
-            LEFT JOIN payment_request_line prl ON prl.payment_request_id = pr.id
-            WHERE pr.trip_id IS NOT NULL
-            GROUP BY pr.id, pr.name, pr.trip_id, pr.requester_id, pr.create_date
-        ),
-        request_groups AS (
-            SELECT
-                trip_id,
-                request_day,
-                SUM(amount) AS amount,
-                string_agg(payment_request_name, ', ' ORDER BY payment_request_id) AS payment_request_name,
-                string_agg(DISTINCT NULLIF(line_note, ''), ' · ') AS line_note,
-                MIN(payment_request_id) AS payment_request_id
-            FROM created_requests
-            GROUP BY trip_id, request_day
-        ),
-        target AS (
-            SELECT COALESCE(
-                :report_date,
-                (now() AT TIME ZONE 'Africa/Addis_Ababa')::date
-            ) AS report_day
-        ),
-        request_rows AS (
-            SELECT
-                COALESCE(t.id, -rg.payment_request_id) AS trip_id,
-                rg.request_day AS trip_day,
-                driver.name AS driver_name,
-                COALESCE(
-                    v.license_plate,
-                    NULLIF(substring(COALESCE(rg.line_note, '') from '[Pp]late[[:space:]]*[Nn]o[[:space:]]*([0-9]+)'), '')
-                ) AS plate_number,
-                departure.name AS departure_name,
-                destination.name AS destination_name,
-                COALESCE(r.amount, 0) AS revenue_total,
-                COALESCE(r.unconfirmed_amount, 0) AS unconfirmed_amount,
-                rg.amount AS cost_total,
-                r.customer_name AS customer_name,
-                NULL::numeric AS latest_receivable_amount,
-                NULL::text AS latest_receivable_state,
-                NULL::text AS latest_receivable_trip,
-                NULL::date AS latest_receivable_day,
-                NULL::text AS counted_from_receivable,
-                NULL::text AS counted_from_trip,
-                NULL::date AS counted_from_day,
-                NULL::text AS source_note,
-                notes.revenue_description
-            FROM request_groups rg
-            JOIN target ON rg.request_day = target.report_day
-            LEFT JOIN trip_trip t ON t.id = rg.trip_id
-            LEFT JOIN fleet_vehicle v ON t.vehicle_id = v.id
-            LEFT JOIN hr_employee driver ON t.driver_id = driver.id
-            LEFT JOIN trip_location departure ON t.departure_id = departure.id
-            LEFT JOIN trip_location destination ON t.destination_id = destination.id
-            LEFT JOIN revenue r ON r.trip_id = rg.trip_id
-            LEFT JOIN revenue_notes notes ON notes.trip_id = rg.trip_id
-            WHERE COALESCE(rg.amount, 0) <> 0
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM trip_rows existing
-                  JOIN target report_target ON existing.trip_day = report_target.report_day
-                  WHERE existing.trip_id = rg.trip_id
-              )
-        ),
-        report_rows AS (
-            SELECT trip_rows.*
-            FROM trip_rows
-            JOIN target ON trip_rows.trip_day = target.report_day
-            UNION ALL
-            SELECT * FROM request_rows
-        )
+        report_rows AS (SELECT * FROM trip_rows)
         SELECT
             ROW_NUMBER() OVER (ORDER BY plate_number NULLS LAST, driver_name NULLS LAST, trip_id) AS no,
             report_rows.*
         FROM report_rows
         ORDER BY no
-        LIMIT 500
     """), {"report_date": report_date})
     except Exception:
         saved = cache_get_stale(cache_key) or (cache_get_stale(today_key) if report_date == addis_today else None)
-        if saved is None:
-            saved = cache_get_stale(f"fleet:reports:daily-profit:v22:{requested}") or (
-                cache_get_stale("fleet:reports:daily-profit:v22:today") if report_date == addis_today else None
-            )
-        if isinstance(saved, dict):
+        if isinstance(saved, dict) and str(saved.get("report_date")) == requested:
             saved = dict(saved)
             saved["_warning"] = "Showing the saved copy. The live database did not answer."
             scoped = _scope_daily_payload(saved, user or {})
@@ -1881,7 +1667,7 @@ async def daily_profit_report(
     }
     cache_set(cache_key, response)
     if report_date == datetime.now(ZoneInfo("Africa/Addis_Ababa")).date():
-        cache_set("fleet:reports:daily-profit:v27:today", response)
+        cache_set("fleet:reports:daily-profit:v28:today", response)
     scoped = _scope_daily_payload(response, user or {})
     if isinstance(scoped, dict) and isinstance(scoped.get("rows"), list):
         scoped["totals"] = _daily_profit_totals(scoped["rows"])
@@ -1952,9 +1738,9 @@ async def save_daily_profit_custom_data(
         count = 1
 
     custom_map = get_custom_entries(report_date)
-    keys = [f"fleet:reports:daily-profit:v27:{report_date}"]
+    keys = [f"fleet:reports:daily-profit:v28:{report_date}"]
     if report_date == datetime.now(ZoneInfo("Africa/Addis_Ababa")).date().isoformat():
-        keys.append("fleet:reports:daily-profit:v27:today")
+        keys.append("fleet:reports:daily-profit:v28:today")
     for ckey in keys:
         cached = cache_get(ckey) or cache_get_stale(ckey)
         if cached and isinstance(cached.get("rows"), list):

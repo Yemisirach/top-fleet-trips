@@ -21,31 +21,31 @@ class FleetStoreTests(unittest.IsolatedAsyncioTestCase):
             active -= 1
             return name != "payments"
 
-        with patch.object(fleet_store, "_lock", asyncio.Lock()), \
+        with patch.object(fleet_store, "database_port_open", return_value=True), patch.object(fleet_store, "_lock", asyncio.Lock()), \
              patch.object(fleet_store, "_refresh", refresh), \
              patch.object(fleet_store, "cache_mark_synced", return_value={"live": True}) as mark:
             status = await fleet_store.sync_fleet_store("background")
         self.assertEqual(peak, 3)
-        self.assertEqual(len(seen), 14)
-        self.assertEqual(status["stored_count"], 13)
+        self.assertEqual(len(seen), 15)
+        self.assertEqual(status["stored_count"], 14)
         self.assertEqual(status["failed_count"], 1)
         self.assertEqual(mark.call_args.args[2], ["payments"])
 
     async def test_total_failure_preserves_last_success_time(self):
-        with patch.object(fleet_store, "_lock", asyncio.Lock()), \
+        with patch.object(fleet_store, "database_port_open", return_value=True), patch.object(fleet_store, "_lock", asyncio.Lock()), \
              patch.object(fleet_store, "_refresh", AsyncMock(return_value=False)), \
              patch.object(fleet_store, "cache_sync_status", return_value={"synced_at": "previous"}), \
              patch.object(fleet_store, "cache_mark_synced") as mark:
             status = await fleet_store.sync_fleet_store("manual")
         self.assertFalse(status["live"])
         self.assertEqual(status["synced_at"], "previous")
-        self.assertEqual(status["failed_count"], 14)
+        self.assertEqual(status["failed_count"], 15)
         mark.assert_not_called()
 
     async def test_background_does_not_overlap_an_active_sync(self):
         lock = asyncio.Lock()
         await lock.acquire()
-        with patch.object(fleet_store, "_lock", lock), \
+        with patch.object(fleet_store, "database_port_open", return_value=True), patch.object(fleet_store, "_lock", lock), \
              patch.object(fleet_store, "cache_sync_status", return_value={}), \
              patch.object(fleet_store, "_refresh", AsyncMock()) as refresh:
             status = await fleet_store.sync_fleet_store("background")
